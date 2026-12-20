@@ -48,7 +48,7 @@ const Palette& palette();
 // Sizes in pixels at scale 1 (96 DPI); style.FontScaleDpi scales them.
 namespace font_size {
 constexpr float body = 14.0f;
-constexpr float small = 12.5f;
+constexpr float caption = 12.5f;  // not "small": the Windows SDK defines small as char
 constexpr float eyebrow = 11.0f;
 constexpr float wordmark = 30.0f;
 }  // namespace font_size

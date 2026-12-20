@@ -490,7 +490,11 @@ Checked in a Linux environment (no Windows, no GPU, no display):
   was attempted against stand-in OpenCV and ONNX Runtime libraries (no Windows
   builds of those are available here). Its only unresolved symbols were
   OpenCV's and ONNX Runtime's. All Direct3D 11, DXGI, DWM and Win32 symbols
-  resolved.
+  resolved. The MinGW headers differ from the Windows SDK's that MSVC uses:
+  the SDK's `rpcndr.h` defines `small` as `char`, MinGW's does not, and a
+  `font_size::small` broke the MSVC build of `4f66523` although every check
+  here passed. The sources are now also compiled with `-Dsmall=char`, which
+  rejects that code.
 - The window, rendered with `ui_shot` at scale 1 and 1.5 and looked at. That
   found layout bugs since fixed: the Active model table's value column shrank
   to one character, and three lines of text ran past the panel's edge.
@@ -509,8 +513,14 @@ Checked in a Linux environment (no Windows, no GPU, no display):
   the classes dropdown open and with the copy box open (each opened by a click
   through `ui_shot --drag x,y,0`), and with a stretched game.
 
+The Actions run for `4f66523` (the black-and-silver look) failed to compile
+`main.cpp` because of that `small` macro; the fix has not been through Actions
+yet. Its *Report failures* step also stopped at the first log without an error
+line (the shell runs with `pipefail`), so the error was not annotated; it now
+reports every log (tried here with the same shell flags).
+
 Checked on GitHub Actions (`windows-latest`, no GPU, no one watching the
-screen), on the commit that added the features above:
+screen), on `4d548f9`, the last commit before the new look:
 
 - MSVC Release build of everything, linked against vcpkg's OpenCV, spdlog and
   imgui and ONNX Runtime 1.32.0 (CPU): exit 0, **no compiler warning lines**.

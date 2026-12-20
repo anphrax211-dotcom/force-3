@@ -130,7 +130,7 @@ void size_row(const char* label, const char* id, int* edit, cv::Size& target) {
 // A faint, small, wrapped line in the value column, under a property row.
 void row_note(const std::string& text) {
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
-    ImGui::PushFont(nullptr, font_size::small);
+    ImGui::PushFont(nullptr, font_size::caption);
     colored_text(palette().faint, text);
     ImGui::PopFont();
 }
@@ -767,7 +767,7 @@ void App::draw_copy_popup() {
         copy_preset();
         ImGui::CloseCurrentPopup();
     }
-    ImGui::PushFont(nullptr, font_size::small);
+    ImGui::PushFont(nullptr, font_size::caption);
     colored_text(palette().faint,
                  "The model, classes, confidence, iou and FOV. Paste it into the \"presets\" "
                  "list of " + std::filesystem::path(files_.presets).filename().string() +
@@ -1012,7 +1012,7 @@ void App::draw_fov_map() {
     ImGui::PushFont(fonts().strong, 13.0f);
     draw->AddText(ImVec2(min.x + pad, min.y + pad * 0.8f), ImGui::GetColorU32(p.text), text);
     ImGui::PopFont();
-    ImGui::PushFont(nullptr, font_size::small);
+    ImGui::PushFont(nullptr, font_size::caption);
     const char* hint = "drag up or down";
     const ImVec2 hint_size = ImGui::CalcTextSize(hint);
     draw->AddText(ImVec2(max.x - pad - hint_size.x, max.y - pad * 0.8f - hint_size.y),
@@ -1178,7 +1178,7 @@ void App::draw_log() {
                       ImGuiWindowFlags_HorizontalScrollbar);
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
-    ImGui::PushFont(nullptr, font_size::small);
+    ImGui::PushFont(nullptr, font_size::caption);
     const bool at_bottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY();
     for (const LogBuffer::Entry& entry : log_.entries()) {
         const ImVec4 color = entry.level >= spdlog::level::err    ? p.error
@@ -1368,7 +1368,7 @@ void App::draw_preview() {
             ? &active->detector->class_names()
             : nullptr;
     const float box_rounding = 4.0f * ui_scale_;
-    ImGui::PushFont(fonts().strong, font_size::small);
+    ImGui::PushFont(fonts().strong, font_size::caption);
     for (const Detection& detection : result_.detections) {
         const cv::Rect& box = detection.bbox;
         const ImVec2 box_min = map(cv::Point2f(box.tl()));
