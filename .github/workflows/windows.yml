@@ -42,6 +42,7 @@ jobs:
       - name: Set up the vcpkg binary cache
         id: vcpkg
         run: |
+          trap 'echo "::error title=$GITHUB_JOB step::$BASH_COMMAND exited with $?"' ERR
           root=$(cygpath -m "$VCPKG_INSTALLATION_ROOT")
           cache=$(cygpath -m "$RUNNER_TEMP")/vcpkg-cache
           mkdir -p "$cache"
@@ -62,16 +63,18 @@ jobs:
       # has the same API and the same onnxruntime.dll name; see the README.
       - name: Download ONNX Runtime
         run: |
+          trap 'echo "::error title=$GITHUB_JOB step::$BASH_COMMAND exited with $?"' ERR
           name="onnxruntime-win-x64-$ORT_VERSION"
           curl -sSfL -o "$RUNNER_TEMP/$name.zip" \
             "https://github.com/microsoft/onnxruntime/releases/download/v$ORT_VERSION/$name.zip"
-          unzip -q "$RUNNER_TEMP/$name.zip" -d "$RUNNER_TEMP"
+          7z x -y -o"$RUNNER_TEMP" "$RUNNER_TEMP/$name.zip" > /dev/null  # Git Bash has no unzip
           root=$(cygpath -m "$RUNNER_TEMP/$name")
           test -f "$root/lib/onnxruntime.lib"
           echo "ONNXRUNTIME_ROOT=$root" >> "$GITHUB_ENV"
 
       - name: Configure
         run: |
+          trap 'echo "::error title=$GITHUB_JOB step::$BASH_COMMAND exited with $?"' ERR
           cmake -B build -S . \
             -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT_CMAKE/scripts/buildsystems/vcpkg.cmake" \
             -DONNXRUNTIME_ROOT="$ONNXRUNTIME_ROOT" 2>&1 | tee configure.log
@@ -86,6 +89,7 @@ jobs:
 
       - name: Build
         run: |
+          trap 'echo "::error title=$GITHUB_JOB step::$BASH_COMMAND exited with $?"' ERR
           cmake --build build --config Release --parallel 2>&1 | tee build.log
           status=${PIPESTATUS[0]}
           warnings=$(grep -cE ': warning [A-Z]+[0-9]+' build.log || true)
@@ -94,6 +98,7 @@ jobs:
 
       - name: Test
         run: |
+          trap 'echo "::error title=$GITHUB_JOB step::$BASH_COMMAND exited with $?"' ERR
           ctest --test-dir build -C Release --output-on-failure 2>&1 | tee test.log
           status=${PIPESTATUS[0]}
           summary=$(grep -E 'checks, [0-9]+ failed|tests passed|tests failed' test.log | tr '\n' ' ')
@@ -102,6 +107,7 @@ jobs:
 
       - name: Smoke run
         run: |
+          trap 'echo "::error title=$GITHUB_JOB step::$BASH_COMMAND exited with $?"' ERR
           # Starts the window, Direct3D 11, ImGui, the model switcher and the
           # capture, runs the loop for a few seconds and exits. The runner's
           # display may not support Desktop Duplication: that is reported,
@@ -118,6 +124,7 @@ jobs:
       - name: Report failures
         if: failure()
         run: |
+          trap 'echo "::error title=$GITHUB_JOB step::$BASH_COMMAND exited with $?"' ERR
           # Workflow commands need %, CR and LF escaped.
           escape() { sed -e 's/%/%25/g' -e 's/\r//g' | awk '{printf "%s%%0A", $0}'; }
           for log in configure.log build.log test.log smoke.log; do
@@ -131,6 +138,7 @@ jobs:
 
       - name: Package
         run: |
+          trap 'echo "::error title=$GITHUB_JOB step::$BASH_COMMAND exited with $?"' ERR
           mkdir -p package/force-app
           cp build/Release/force_app.exe build/Release/*.dll package/force-app/
           cp -r tests/data package/force-app/test-data
