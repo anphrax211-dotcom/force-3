@@ -1,7 +1,7 @@
 #pragma once
 
 // The app's look: the ImGui style, the fonts and the colors App draws with,
-// after the Novak site (truthsvault.com): black surfaces, hairline borders,
+// after a reference website ("the site" in comments): black surfaces, hairline borders,
 // silver "chrome" accents, Inter for text and Anton for the wordmark. Shared
 // by the Windows app and tools/ui_shot.cpp, so a rendered PNG shows the same
 // style as the app.

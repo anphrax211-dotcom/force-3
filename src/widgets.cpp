@@ -4,12 +4,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
 
 namespace ui {
 namespace {
+constexpr float kPi = 3.14159265358979f;
 
 float scale() { return ImGui::GetStyle().FontScaleDpi; }
 
@@ -271,11 +273,11 @@ float eyebrow_width(const char* text) {
     return width;
 }
 
-bool section(const char* title) {
+bool section(const char* title, bool default_open) {
     const Palette& p = palette();
     ImGuiStorage* storage = ImGui::GetStateStorage();
     const ImGuiID id = ImGui::GetID(title);
-    bool open = storage->GetBool(id, true);
+    bool open = storage->GetBool(id, default_open);
 
     ImDrawList* list = ImGui::GetWindowDrawList();
     ImGui::Dummy(ImVec2(0.0f, 2.0f * scale()));
@@ -319,6 +321,59 @@ void field(const char* label) {
     ImGui::TextColored(palette().dim, "%s", label);
     ImGui::SameLine(x + field_label_width());
     ImGui::SetNextItemWidth(-FLT_MIN);
+}
+
+bool icon_button(const char* id, Icon icon, const char* tooltip) {
+    const Palette& p = palette();
+    const float side = ImGui::GetFrameHeight();
+    const ImVec2 min = ImGui::GetCursorScreenPos();
+    const bool pressed = ImGui::Button(id, ImVec2(side, side));
+    const bool hovered = ImGui::IsItemHovered();
+    const bool held = ImGui::IsItemActive();
+    ImGui::SetItemTooltip("%s", tooltip);
+    ImDrawList* list = ImGui::GetWindowDrawList();
+    const ImU32 color = ImGui::GetColorU32(hovered ? p.text : p.soft);
+    const float u = side / 28.0f;  // icon units: drawn for a 28 px button
+    const ImVec2 c(min.x + side * 0.5f, min.y + side * 0.5f);
+    const float stroke = 1.5f * u;
+    switch (icon) {
+        case Icon::reload: {
+            // An open ring with an arrowhead at its end.
+            const float r = 6.0f * u;
+            const float start = -kPi * 0.35f;
+            const float end = kPi * 1.35f;
+            list->PathArcTo(c, r, start, end, 24);
+            list->PathStroke(color, ImDrawFlags_None, stroke);
+            const ImVec2 tip(c.x + r * std::cos(start), c.y + r * std::sin(start));
+            const float a = 3.2f * u;
+            list->AddTriangleFilled(ImVec2(tip.x - a * 0.2f, tip.y - a * 1.1f),
+                                    ImVec2(tip.x + a * 1.1f, tip.y + a * 0.15f),
+                                    ImVec2(tip.x - a * 0.6f, tip.y + a * 0.75f), color);
+            break;
+        }
+        case Icon::copy: {
+            // Two overlapping sheets.
+            const float w = 9.0f * u;
+            const float h = 11.0f * u;
+            const float shift = 3.0f * u;
+            const ImVec2 back(c.x - w * 0.5f - shift * 0.5f, c.y - h * 0.5f - shift * 0.5f);
+            const ImVec2 front(back.x + shift, back.y + shift);
+            const float rounding = 2.0f * u;
+            list->AddRect(back, ImVec2(back.x + w, back.y + h), color, rounding, 0, stroke);
+            // Hides the back sheet's lines: the panel's color, then the
+            // button's tint over it, as behind the icon.
+            const ImVec2 front_max(front.x + w, front.y + h);
+            list->AddRectFilled(front, front_max, ImGui::GetColorU32(p.surface), rounding);
+            list->AddRectFilled(front, front_max,
+                                ImGui::GetColorU32(held      ? ImGuiCol_ButtonActive
+                                                   : hovered ? ImGuiCol_ButtonHovered
+                                                             : ImGuiCol_Button),
+                                rounding);
+            list->AddRect(front, ImVec2(front.x + w, front.y + h), color, rounding, 0, stroke);
+            break;
+        }
+    }
+    return pressed;
 }
 
 bool segmented(const char* id, const char* const* labels, int count, int* index) {

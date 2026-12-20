@@ -101,6 +101,40 @@ std::string size_text(cv::Size size) {
     return std::to_string(size.width) + " x " + std::to_string(size.height);
 }
 
+// A property row of two numbers, width x height. `target` takes them when a
+// field is left after an edit, clamped to 1..16384.
+void size_row(const char* label, const char* id, int* edit, cv::Size& target) {
+    ui::field(label);
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float width = std::max(1.0f, (ImGui::GetContentRegionAvail().x -
+                                        ImGui::CalcTextSize("x").x - style.ItemSpacing.x * 2.0f) *
+                                           0.5f);
+    ImGui::PushID(id);
+    ImGui::SetNextItemWidth(width);
+    ImGui::InputInt("##width", &edit[0], 0, 0);
+    bool done = ImGui::IsItemDeactivatedAfterEdit();
+    ImGui::SameLine();
+    ImGui::TextColored(palette().dim, "x");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(width);
+    ImGui::InputInt("##height", &edit[1], 0, 0);
+    done = ImGui::IsItemDeactivatedAfterEdit() || done;
+    ImGui::PopID();
+    if (done) {
+        edit[0] = std::clamp(edit[0], 1, 16384);
+        edit[1] = std::clamp(edit[1], 1, 16384);
+        target = cv::Size(edit[0], edit[1]);
+    }
+}
+
+// A faint, small, wrapped line in the value column, under a property row.
+void row_note(const std::string& text) {
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
+    ImGui::PushFont(nullptr, font_size::small);
+    colored_text(palette().faint, text);
+    ImGui::PopFont();
+}
+
 std::tm local_time(std::time_t time) {
     std::tm local{};
 #ifdef _WIN32
@@ -250,7 +284,7 @@ void App::draw() {
     draw_tuning();
     draw_fov_controls();
     draw_resolution_controls();
-    draw_status();
+    draw_advanced();
     draw_log();
     ImGui::EndChild();
 
@@ -437,13 +471,10 @@ void App::copy_preset() {
     const std::string name =
         preset_name_[0] != '\0' ? std::string(preset_name_) : active->entry.id + "-custom";
     const bool by_name = active->detector->class_name_source() != ClassNameSource::Generated;
-    std::optional<ScreenRegion> region;
-    if (preset_with_region_) {
-        region = region_in_use();
-    }
+    // No region: the capture follows the FOV circle, which max_distance sets.
     const std::string json =
         to_json(make_preset(name, active->entry.id, session_.tuning(), session_.classes(),
-                            active->detector->class_names(), by_name, region));
+                            active->detector->class_names(), by_name, std::nullopt));
     ImGui::SetClipboardText(json.c_str());
     spdlog::info("preset copied to the clipboard: {}", json);
     notice_ = "Copied preset '" + name + "'. Paste it into the \"presets\" list of " +
@@ -654,11 +685,17 @@ void App::draw_model_controls() {
         ImGui::EndCombo();
     }
 
+    // The preset, then two icon buttons: copy the current settings as a
+    // preset, and read the files again.
     const std::optional<Preset>& current = session_.preset();
     const std::string preset_preview =
         current ? current->name + (session_.preset_modified() ? " (edited)" : "")
                 : std::string("(none)");
     ui::field("Preset");
+    const float side = ImGui::GetFrameHeight();
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    ImGui::SetNextItemWidth(
+        std::max(40.0f * ui_scale_, ImGui::GetContentRegionAvail().x - 2.0f * (side + spacing)));
     if (ImGui::BeginCombo("##preset", preset_preview.c_str())) {
         for (const Preset& preset : session_.presets()) {
             const bool selected = current && current->name == preset.name;
@@ -673,17 +710,28 @@ void App::draw_model_controls() {
         }
         ImGui::EndCombo();
     }
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
-    if (ImGui::Button("Reload")) {
+    ImGui::SameLine();
+    ImGui::BeginDisabled(active == nullptr);
+    if (ui::icon_button("##copy_preset", ui::Icon::copy, "Copy the current settings as a preset")) {
+        ImGui::OpenPopup("copy_preset");
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    const std::string reload_tip = "Read " + files_.models + " and " + files_.presets + " again";
+    if (ui::icon_button("##reload", ui::Icon::reload, reload_tip.c_str())) {
         reload_registry();
     }
-    ImGui::SetItemTooltip("Read %s and %s again", files_.models.c_str(),
-                          files_.presets.c_str());
-    ImGui::SameLine();
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextColored(palette().faint, "%s, %s",
-                       std::filesystem::path(files_.models).filename().string().c_str(),
-                       std::filesystem::path(files_.presets).filename().string().c_str());
+    draw_copy_popup();
+
+    // What the Active model panel used to list, down to the times.
+    if (const std::optional<ActiveFields> fields = session_.active_fields()) {
+        char text[128];
+        std::snprintf(text, sizeof(text), "Built in %.0f ms \xC2\xB7 inference %.1f ms on average",
+                      fields->build_ms, active->detector->get_avg_inference_ms());
+        row_note(text);
+    } else {
+        row_note("No model loaded: pick a model or a preset.");
+    }
 
     if (const std::optional<DetectionSession::Pending>& pending = session_.pending()) {
         char text[256];
@@ -692,6 +740,40 @@ void App::draw_model_controls() {
                       active ? quoted(active->entry.id).c_str() : "nothing");
         ui::callout("pending", ui::Callout::info, text);
     }
+}
+
+// The name for Copy as preset, asked for in a small popup. Called right after
+// the reload button: the popup opens under the Preset row, right-aligned with it.
+void App::draw_copy_popup() {
+    const ImVec2 row_end = ImGui::GetItemRectMax();
+    ImGui::SetNextWindowPos(ImVec2(row_end.x, row_end.y + ImGui::GetStyle().ItemSpacing.y),
+                            ImGuiCond_Appearing, ImVec2(1.0f, 0.0f));
+    ImGui::SetNextWindowSize(ImVec2(300.0f * ui_scale_, 0.0f));
+    if (!ImGui::BeginPopup("copy_preset")) {
+        return;
+    }
+    const ActiveModel* active = session_.active();
+    ui::eyebrow("Copy as preset", palette().dim);
+    ImGui::Spacing();
+    if (ImGui::IsWindowAppearing()) {
+        ImGui::SetKeyboardFocusHere();
+    }
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    const std::string hint = active ? active->entry.id + "-custom" : std::string("name");
+    const bool entered =
+        ImGui::InputTextWithHint("##preset_name", hint.c_str(), preset_name_,
+                                 sizeof(preset_name_), ImGuiInputTextFlags_EnterReturnsTrue);
+    if (ui::primary_button("Copy to clipboard", ImVec2(-FLT_MIN, 0.0f)) || entered) {
+        copy_preset();
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::PushFont(nullptr, font_size::small);
+    colored_text(palette().faint,
+                 "The model, classes, confidence, iou and FOV. Paste it into the \"presets\" "
+                 "list of " + std::filesystem::path(files_.presets).filename().string() +
+                     ", then press reload.");
+    ImGui::PopFont();
+    ImGui::EndPopup();
 }
 
 void App::draw_errors() {
@@ -718,30 +800,15 @@ void App::draw_tuning() {
         return;
     }
     Tuning& tuning = session_.tuning();
-    ui::field("conf");
+    ui::field("confidence");
     ui::slider_float("##conf", &tuning.conf, 0.0f, 1.0f, "%.2f");
-    ui::field("iou");
-    ui::slider_float("##iou", &tuning.iou, 0.0f, 1.0f, "%.2f");
+    ImGui::SetItemTooltip("The confidence a detection needs to be shown");
     draw_classes();
-
-    const ActiveModel* active = session_.active();
-    if (active) {
-        ImGui::Spacing();
-        const std::string hint = active->entry.id + "-custom";
-        ui::field("save as");
-        ImGui::InputTextWithHint("##preset_name", hint.c_str(), preset_name_,
-                                 sizeof(preset_name_));
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
-        if (ImGui::Button("Copy as preset")) {
-            copy_preset();
-        }
-        ImGui::SameLine(0.0f, 14.0f * ui_scale_);
-        ui::checkbox("with region", &preset_with_region_);
-    }
 }
 
-// The active model's classes, as checkboxes. ClassFilter cannot hold an
-// empty list, so the last checked class cannot be unchecked.
+// The active model's classes, in a dropdown: "All classes", then a checkbox
+// for each. ClassFilter cannot hold an empty list, so the last checked class
+// cannot be unchecked; checking every class is "All classes".
 void App::draw_classes() {
     const ActiveModel* active = session_.active();
     if (!active) {
@@ -752,59 +819,66 @@ void App::draw_classes() {
     if (count == 0) {
         return;
     }
-    ui::field("classes");
-    bool all = session_.classes().all();
-    if (ui::checkbox("All", &all)) {
-        if (all) {
-            session_.set_target_classes(ClassFilter());
-        } else {
-            // Every class, listed: uncheck the ones not wanted.
-            std::vector<int> ids(static_cast<std::size_t>(count));
-            for (int id = 0; id < count; ++id) {
-                ids[static_cast<std::size_t>(id)] = id;
+    const ClassFilter& filter = session_.classes();
+    const auto name_of = [&](int id) {
+        const std::string& name = names[static_cast<std::size_t>(id)];
+        return name.empty() ? std::to_string(id) : name;
+    };
+    std::string preview = "All classes";
+    if (!filter.all()) {
+        const std::vector<int>& ids = filter.ids();
+        if (ids.size() <= 2) {
+            preview.clear();
+            for (const int id : ids) {
+                preview += (preview.empty() ? "" : ", ") + name_of(id);
             }
-            session_.set_target_classes(ClassFilter(std::move(ids)));
+        } else {
+            preview = std::to_string(ids.size()) + " of " + std::to_string(count) + " classes";
         }
     }
-    if (session_.classes().all()) {
+
+    ui::field("classes");
+    // Tall enough for up to 10 rows, then it scrolls.
+    const float rows = static_cast<float>(std::min(count + 1, 10));
+    ImGui::SetNextWindowSizeConstraints(
+        ImVec2(0.0f, 0.0f),
+        ImVec2(FLT_MAX, rows * ImGui::GetFrameHeightWithSpacing() +
+                            ImGui::GetStyle().WindowPadding.y * 2.0f));
+    if (!ImGui::BeginCombo("##classes", preview.c_str())) {
         return;
     }
-    const float rows = static_cast<float>(std::min(count, 8));
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
-    const ImVec2 padding(10.0f * ui_scale_, 6.0f * ui_scale_);
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, palette().raised);
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, ImGui::GetStyle().FrameRounding);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, padding);
-    ImGui::BeginChild("classes",
-                      ImVec2(0.0f, rows * ImGui::GetFrameHeightWithSpacing() -
-                                       ImGui::GetStyle().ItemSpacing.y + padding.y * 2.0f),
-                      ImGuiChildFlags_Borders);
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor();
+    if (ImGui::Selectable("All classes", filter.all())) {
+        session_.set_target_classes(ClassFilter());
+    }
     for (int id = 0; id < count; ++id) {
-        const std::vector<int>& ids = session_.classes().ids();
-        bool checked = std::binary_search(ids.begin(), ids.end(), id);
-        const bool last = checked && ids.size() == 1;
-        const std::string label =
-            names[static_cast<std::size_t>(id)] + " (" + std::to_string(id) + ")##class";
+        const ClassFilter& now = session_.classes();
+        const bool all = now.all();
+        const std::vector<int>& ids = now.ids();
+        bool checked = all || std::binary_search(ids.begin(), ids.end(), id);
+        const bool last = !all && checked && ids.size() == 1;
+        const std::string label = name_of(id) + " (" + std::to_string(id) + ")##class";
         ImGui::PushID(id);
         ImGui::BeginDisabled(last);
         if (ui::checkbox(label.c_str(), &checked)) {
-            std::vector<int> next = ids;
-            if (checked) {
-                next.push_back(id);
-            } else {
-                next.erase(std::remove(next.begin(), next.end(), id), next.end());
+            std::vector<int> next;
+            for (int other = 0; other < count; ++other) {
+                const bool on = other == id ? checked
+                                            : all || std::binary_search(ids.begin(), ids.end(), other);
+                if (on) {
+                    next.push_back(other);
+                }
             }
-            session_.set_target_classes(ClassFilter(std::move(next)));
+            session_.set_target_classes(static_cast<int>(next.size()) == count
+                                            ? ClassFilter()
+                                            : ClassFilter(std::move(next)));
         }
         ImGui::EndDisabled();
         if (last) {
-            ImGui::SetItemTooltip("One class has to stay on. Check All to target every class.");
+            ImGui::SetItemTooltip("One class has to stay on. Choose All classes to target every class.");
         }
         ImGui::PopID();
     }
-    ImGui::EndChild();
+    ImGui::EndCombo();
 }
 
 // The FOV circle: drag its map up or down, or use the slider. The capture
@@ -814,7 +888,6 @@ void App::draw_fov_controls() {
         fov_editing_ = false;
         return;
     }
-    const Palette& p = palette();
     draw_fov_map();  // sets fov_editing_ while the map is dragged
 
     Tuning& tuning = session_.tuning();
@@ -828,30 +901,8 @@ void App::draw_fov_controls() {
     }
     fov_editing_ = fov_editing_ || ImGui::IsItemActive();
 
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
-    ImGui::PushFont(nullptr, font_size::small);
-    colored_text(p.faint, std::string(capture_ ? "Capturing " : "Captures ") +
-                              region_text(region_in_use()) +
-                              (stretch().identity() ? "" : " game pixels") +
-                              ". Only detections inside the circle can be the target.");
-    ImGui::PopFont();
-
-    ImGui::Spacing();
-    ui::field("reference");
-    ui::checkbox("Custom point", &custom_reference_);
-    if (custom_reference_) {
-        ui::field("x, y (px)");
-        ImGui::InputInt2("##reference", reference_xy_);
-    }
-    const cv::Point reference = reference_screen();
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
-    ImGui::PushFont(nullptr, font_size::small);
-    colored_text(p.faint, "The circle is centered on (" + std::to_string(reference.x) + ", " +
-                              std::to_string(reference.y) + ")" +
-                              (custom_reference_ ? "" : ", the monitor's center"));
-    ImGui::PopFont();
     if (!frame_.empty()) {
-        const cv::Point in_frame = screen_to_frame(reference, frame_region_);
+        const cv::Point in_frame = screen_to_frame(reference_screen(), frame_region_);
         if (!cv::Rect(0, 0, frame_.cols, frame_.rows).contains(in_frame)) {
             ui::callout("reference", ui::Callout::warning,
                         "The reference point is outside the captured region.");
@@ -888,6 +939,12 @@ void App::draw_fov_map() {
     ImGui::InvisibleButton("##fov_map", size);
     const bool hovered = ImGui::IsItemHovered();
     const bool active = ImGui::IsItemActive();
+    if (!active) {
+        ImGui::SetItemTooltip(
+            "%s %s%s. Only detections inside the circle can be the target.",
+            capture_ ? "Capturing" : "Captures", region_text(fov_capture_region()).c_str(),
+            stretch.identity() ? "" : " game pixels");
+    }
     if (ImGui::IsItemActivated()) {
         fov_drag_start_ = fov_radius();
         fov_dragged_ = 0.0f;
@@ -968,35 +1025,7 @@ void App::draw_resolution_controls() {
     if (!ui::section("Resolution")) {
         return;
     }
-    const Palette& p = palette();
     Resolution next = resolution_;
-
-    // Width x height on one row, taken when the field is left.
-    const auto size_row = [&](const char* label, const char* id, int* edit, cv::Size& target) {
-        ui::field(label);
-        const ImGuiStyle& style = ImGui::GetStyle();
-        const float width = std::max(
-            1.0f, (ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize("x").x -
-                   style.ItemSpacing.x * 2.0f) * 0.5f);
-        ImGui::PushID(id);
-        ImGui::SetNextItemWidth(width);
-        ImGui::InputInt("##width", &edit[0], 0, 0);
-        bool done = ImGui::IsItemDeactivatedAfterEdit();
-        ImGui::SameLine();
-        ImGui::TextColored(p.dim, "x");
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(width);
-        ImGui::InputInt("##height", &edit[1], 0, 0);
-        done = ImGui::IsItemDeactivatedAfterEdit() || done;
-        ImGui::PopID();
-        if (done) {
-            edit[0] = std::clamp(edit[0], 1, 16384);
-            edit[1] = std::clamp(edit[1], 1, 16384);
-            target = cv::Size(edit[0], edit[1]);
-        }
-    };
-
-    size_row("screen", "screen", screen_edit_, next.screen);
 
     ui::field("game");
     const bool scaled = is_scaled(resolution_);
@@ -1039,29 +1068,16 @@ void App::draw_resolution_controls() {
         }
     }
 
-    const Stretch shown = stretch_of(next);
-    std::string info;
-    if (!is_scaled(next)) {
-        info = "The game runs at the screen's resolution: nothing is stretched.";
-    } else {
+    if (is_scaled(next)) {
+        const Stretch shown = stretch_of(next);
         const int radius = fov_radius();
-        char text[200];
+        char text[160];
         std::snprintf(text, sizeof(text),
-                      "%s The %d px FOV circle is %ld x %ld game pixels.",
-                      next.scaling == Scaling::black_bars
-                          ? "Scaled evenly, with bars:"
-                          : "Stretched to fill the screen:",
-                      radius, std::lround(2.0 * radius / shown.x),
+                      "%.2fx across, %.2fx down: the circle is %ld x %ld game pixels.", shown.x,
+                      shown.y, std::lround(2.0 * radius / shown.x),
                       std::lround(2.0 * radius / shown.y));
-        char factors[64];
-        std::snprintf(factors, sizeof(factors), " %.2fx across, %.2fx down.", shown.x, shown.y);
-        info = text;
-        info.insert(info.find(':') + 1, factors);
+        row_note(text);
     }
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
-    ImGui::PushFont(nullptr, font_size::small);
-    colored_text(p.faint, info);
-    ImGui::PopFont();
 
     const cv::Size desktop = desktop_size();
     if (capture_ && is_scaled(resolution_) && desktop != resolution_.game) {
@@ -1077,11 +1093,49 @@ void App::draw_resolution_controls() {
     }
 }
 
-// The active-model fields of the agreed log line.
-void App::draw_status() {
-    if (!ui::section("Active model")) {
+// Settings seldom changed, and the active model's details. Folded at start.
+void App::draw_advanced() {
+    if (!ui::section("Advanced", false)) {
         return;
     }
+    const Palette& p = palette();
+    Tuning& tuning = session_.tuning();
+    ui::field("iou");
+    ui::slider_float("##iou", &tuning.iou, 0.0f, 1.0f, "%.2f");
+    ImGui::SetItemTooltip(
+        "Boxes of one class that overlap more than this are merged into the most confident");
+    row_note("How much boxes may overlap before duplicates merge. 0.45 is usual.");
+
+    ImGui::Spacing();
+    ui::field("reference");
+    ui::checkbox("Custom point", &custom_reference_);
+    if (custom_reference_) {
+        ui::field("x, y (px)");
+        ImGui::InputInt2("##reference", reference_xy_);
+    }
+    const cv::Point reference = reference_screen();
+    row_note("The FOV circle's center, where targets are measured from: (" +
+             std::to_string(reference.x) + ", " + std::to_string(reference.y) + ")" +
+             (custom_reference_ ? "" : ", the monitor's center"));
+
+    ImGui::Spacing();
+    Resolution next = resolution_;
+    size_row("screen", "screen", screen_edit_, next.screen);
+    row_note("The monitor's real resolution, read at startup. Change it if the app "
+             "started while a stretched game was running.");
+    if (next != resolution_) {
+        set_resolution(next);
+    }
+
+    ImGui::Spacing();
+    ImGui::Spacing();
+    ui::eyebrow("Active model", p.faint);
+    ImGui::Spacing();
+    draw_model_details();
+}
+
+// The active-model fields of the agreed log line.
+void App::draw_model_details() {
     const std::optional<ActiveFields> fields = session_.active_fields();
     if (!fields) {
         ImGui::TextColored(palette().dim, "No model loaded: pick a model or a preset.");
@@ -1114,7 +1168,7 @@ void App::draw_status() {
 }
 
 void App::draw_log() {
-    if (!ui::section("Log")) {
+    if (!ui::section("Log", false)) {
         return;
     }
     const Palette& p = palette();

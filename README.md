@@ -224,32 +224,38 @@ Lists every preset in `presets.json` as `name  [model id]`. Choosing one:
 - `(edited)` after the preset's name: the sliders or the classes have been
   changed since it was applied.
 
-**Reload** reads `models.json` and `presets.json` again, so edits to them need
-no restart. If either does not load, the error is shown and the lists in use
-stay. The running model and preset are not touched: to rebuild a model whose
-entry changed, choose it again.
+Two icon buttons follow the Preset dropdown:
+
+- **Copy** (two sheets) opens a small box: type a name (default
+  `<model id>-custom`) and press **Copy to clipboard** or Enter. It puts a
+  `presets.json` entry with the current settings on the clipboard: the name,
+  the model, the checked classes (by name, or by id for generated names),
+  conf, iou, and the FOV radius as `max_distance`. No `region` is written: the
+  FOV sets the capture. Paste it into the `"presets"` list and press reload.
+  The app does not write `presets.json` itself: rewriting it would lose its
+  formatting and any keys the loader does not know. The entry loads back
+  through force-2's loader (`app_core_test` checks this).
+- **Reload** (a circular arrow) reads `models.json` and `presets.json` again,
+  so edits to them need no restart. Its tooltip names the two files. If either does not load, the error is shown and the
+  lists in use stay. The running model and preset are not touched: to rebuild
+  a model whose entry changed, choose it again.
+
+Under the row, one line gives the running model's build time and average
+inference time. The rest of its details are under [Advanced](#advanced).
 
 ### Detection
 
-`conf` and `iou` (0–1). They apply from the next frame, also to the frame
-already on screen. A preset overwrites them, and they can be changed after it.
-The max distance is now the FOV radius, in the *FOV* section.
+*confidence* (0–1) applies from the next frame, also to the frame already on
+screen. A preset overwrites it, and it can be changed after it. iou is under
+[Advanced](#advanced); the max distance is the FOV radius, in the *FOV*
+section.
 
-**All** (on the *classes* row), unchecked, lists the running model's classes
-with a checkbox each: only checked classes are reported. At least one stays
-checked (an empty filter means every class in force-2's `ClassFilter`), so the
-last checked class is greyed out. A preset or a model change replaces the
-selection.
-
-**Copy as preset** puts a `presets.json` entry with the current settings on
-the clipboard: the name typed next to it (default `<model id>-custom`), the
-model, the checked classes (by name, or by id for generated names), conf, iou,
-the FOV radius as `max_distance`, and with **with region** the capture region
-(the FOV's, for other programs that read presets). Paste it into the
-`"presets"` list and press **Reload**. The app does not write `presets.json`
-itself: rewriting it would lose its formatting and any keys the loader does
-not know. The entry loads back through force-2's loader
-(`app_core_test` checks this).
+*classes* is a dropdown. Its button reads **All classes**, the checked names
+(up to two), or `N of M classes`. Inside, **All classes** reports every class
+again, and the running model's classes each have a checkbox: only checked
+classes are reported. At least one stays checked (an empty filter means every
+class in force-2's `ClassFilter`), so the last checked class is greyed out. A
+preset or a model change replaces the selection.
 
 ### FOV
 
@@ -272,22 +278,26 @@ quarter second, and once more when the drag ends: each `set_region()` makes
 force log a line and recreate its staging copy. A region force refuses is
 shown as an error and not retried until the circle or the desktop size changes.
 
-**Custom point** (on the *reference* row) moves the circle's center, which is
-also the point targets are measured from. The default is the primary
-monitor's center.
+The map's tooltip gives the capture region. The circle's center, the point
+targets are measured from, is the primary monitor's center unless set under
+[Advanced](#advanced). A red box shows when that point is outside the region
+being captured.
 
 ### Resolution
 
 For a game that runs at a lower resolution than the monitor, scaled up to fill
 it ("stretched"):
 
-- **screen**: the monitor's real resolution. The default is the desktop's size
-  when the app starts, so start it outside the game, or type it in.
 - **game**: the game's resolution, from a list of common ones or typed in.
   **Same as screen** turns stretching off.
 - **scaling**: **Stretched** fills the screen, scaling across and down
   separately (1440x1080 on 1920x1080: 1.33× across). **Black bars** scales
   evenly as far as it fits.
+
+When scaled, a line under these gives the factors and the circle's size in
+game pixels. The monitor's real resolution (*screen*) is under
+[Advanced](#advanced): it defaults to the desktop's size when the app starts,
+so start it outside the game, or type it in there.
 
 While such a game runs, Windows' desktop, and so the capture, is in the
 game's pixels, but the player sees them scaled. The app measures the FOV and
@@ -304,10 +314,23 @@ setting is wrong): the circle is then not round on the screen. A game that
 stretches its own picture while the desktop stays at the screen's resolution
 needs **Same as screen**: the captured pixels are already the screen's.
 
+### Advanced
+
+Folded when the app starts. It holds what is seldom changed:
+
+- *iou* (0–1): how much two boxes of one class may overlap before force-2's
+  non-maximum suppression keeps only the more confident. 0.45 is the usual
+  value. Like confidence, it applies from the next frame and a preset sets it.
+- *reference*: **Custom point** moves the FOV circle's center, which is also
+  the point targets are measured from, to the x, y typed under it. Unchecked,
+  it is the primary monitor's center. The line under it gives the point in use.
+- *screen*: the monitor's real resolution (see [Resolution](#resolution)).
+- *Active model*: the details below.
+
 ### Active model
 
-The fields of the active-model log line: id and name, path, effective input
-size (and the size requested in `models.json`), `provider()` (and the device
+Under *Advanced*: the fields of the active-model log line: id and name, path,
+effective input size (and the size requested in `models.json`), `provider()` (and the device
 requested), class count and class-name source, preset, target classes,
 conf/iou/max distance, build time, and the average inference time.
 
@@ -323,7 +346,8 @@ active model [preset 'b-green' (model 'game_b')]: 'game_b' ("Game B", tests/data
 Errors show in red boxes under the Start/Stop button: a registry that did not load, the
 last failed build or preset, and capture, preview and snapshot errors (all but
 the first with **Dismiss**). The last copy, reload or snapshot is confirmed in
-green. *Log* shows the last 500 log lines, from all threads.
+green. *Log*, folded when the app starts, shows the last 500 log lines, from
+all threads.
 
 ### Preview
 
@@ -374,8 +398,8 @@ drawn, and the loop keeps capturing and detecting, paced by `grab()`'s wait.
 Stopped and minimized, it sleeps 10 ms per iteration.
 
 A separate capture thread would only be worth adding if inference makes the
-UI sluggish. The *Active model* panel's average inference time shows when
-that is the case.
+UI sluggish. The average inference time under the Preset row shows when that
+is the case.
 
 ### Coordinates
 
@@ -475,6 +499,10 @@ Checked in a Linux environment (no Windows, no GPU, no display):
   whose `max_distance` sets the FOV. The map's drag, through ImGui's real
   input path (`ui_shot --drag`): 30 px up grew the circle from 320 to 491 px,
   25 px down shrank it to 178 px, and the capture region followed.
+- The condensed panel (Advanced and Log folded, the classes dropdown, the copy
+  and reload icons), rendered the same way: folded, with Advanced opened, with
+  the classes dropdown open and with the copy box open (each opened by a click
+  through `ui_shot --drag x,y,0`), and with a stretched game.
 
 Checked on GitHub Actions (`windows-latest`, no GPU, no one watching the
 screen), on the commit that added the features above:

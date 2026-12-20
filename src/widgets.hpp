@@ -28,14 +28,19 @@ void eyebrow(const char* text, const ImVec4& color);
 float eyebrow_width(const char* text);
 
 // A collapsible section: a hairline, then an eyebrow title and a chevron.
-// Open by default; the state is kept in ImGui's storage.
-bool section(const char* title);
+// Open unless `default_open` is false; the state is kept in ImGui's storage.
+bool section(const char* title, bool default_open = true);
 
 // A label column for property rows: the label, dim, then the next item
 // starts at the value column and fills the rest of the line. Give the
 // widget a hidden label ("##id").
 void field(const char* label);
 float field_label_width();
+
+enum class Icon { copy, reload };
+// A square button, a frame high, with an icon drawn in it and `tooltip`
+// on hover.
+bool icon_button(const char* id, Icon icon, const char* tooltip);
 
 // Options side by side in one frame, one chosen: a segmented control as
 // wide as the next item. Returns true when `index` changed.

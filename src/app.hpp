@@ -82,13 +82,15 @@ private:
     void draw_header();
     void draw_capture_controls();
     void draw_model_controls();
+    void draw_copy_popup();
     void draw_errors();
     void draw_tuning();
     void draw_classes();
     void draw_fov_controls();
     void draw_fov_map();
     void draw_resolution_controls();
-    void draw_status();
+    void draw_advanced();
+    void draw_model_details();
     void draw_log();
     void draw_preview();
     void draw_empty_preview();
@@ -132,7 +134,6 @@ private:
     int reference_xy_[2] = {0, 0};
 
     char preset_name_[64] = "";
-    bool preset_with_region_ = true;
     int snapshot_count_ = 0;
 
     int frames_in_window_ = 0;
