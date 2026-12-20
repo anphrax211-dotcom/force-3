@@ -79,6 +79,11 @@ public:
     const std::vector<ModelEntry>& models() const { return models_; }
     const std::vector<Preset>& presets() const { return presets_; }
 
+    // Replaces the model and preset lists, e.g. with a reloaded models.json
+    // and presets.json. The active model, its preset and a pending build are
+    // kept as they are: they hold copies of their entries.
+    void replace_registry(std::vector<ModelEntry> models, std::vector<Preset> presets);
+
     // Runs model `id` without a preset: every class, the current tuning.
     // Another model is built on the worker thread and swapped in by a later
     // poll(), the current one running meanwhile. Selecting the model already
@@ -108,6 +113,16 @@ public:
 
     Tuning& tuning() { return tuning_; }
     const Tuning& tuning() const { return tuning_; }
+
+    // Reports only these classes of the active model from the next
+    // process() on; ClassFilter() reports every class. The preset stays
+    // (see preset_modified()); the next model swap replaces the classes with
+    // its preset's, or every class.
+    void set_target_classes(ClassFilter classes);
+
+    // Whether the classes or the tuning differ from what the current preset
+    // set: edited since it was applied. False without a preset.
+    bool preset_modified() const;
 
     // The region of the last preset applied that had one, handed out once.
     std::optional<ScreenRegion> take_region_request();
@@ -145,6 +160,7 @@ private:
     std::unique_ptr<ActiveModel> active_;
     std::optional<Preset> preset_;
     ClassFilter classes_;
+    ClassFilter preset_classes_;  // what the preset set, for preset_modified()
     Tuning tuning_;
     std::optional<ScreenRegion> region_request_;
     std::uint64_t generation_ = 0;

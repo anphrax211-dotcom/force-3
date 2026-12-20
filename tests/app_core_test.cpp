@@ -4,9 +4,13 @@
 //
 // Usage: app_core_test <tests/data folder>
 
+#include "capture_status.hpp"
 #include "geometry.hpp"
+#include "json_export.hpp"
 #include "log_buffer.hpp"
 #include "session.hpp"
+
+#include <opencv2/core/persistence.hpp>
 
 #include <spdlog/logger.h>
 #include <spdlog/spdlog.h>
@@ -16,7 +20,9 @@
 #include <cstdio>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -109,6 +115,54 @@ void test_geometry() {
     const cv::Point2f mapped = capped.to_preview({100.0f, 100.0f});
     CHECK(approx(mapped.x, 280.0f) && approx(mapped.y, 100.0f));
     CHECK(approx(fit_preview({0, 0}, {100.0f, 100.0f}).scale, 0.0f));
+
+    // The app warns when its own window overlaps the capture region.
+    const ScreenRegion capture{220, 640, 640, 640};  // centered on 1920x1080
+    CHECK(overlaps(capture, ScreenRegion{100, 100, 860, 1400}));
+    CHECK(overlaps(capture, ScreenRegion{859, 1279, 10, 10}));   // shares one pixel
+    CHECK(!overlaps(capture, ScreenRegion{860, 640, 100, 100}));  // just below
+    CHECK(!overlaps(capture, ScreenRegion{220, 1280, 640, 400}));  // just right
+    CHECK(!overlaps(capture, ScreenRegion{0, -1500, 1000, 1400}));  // another monitor
+    CHECK(!overlaps(capture, ScreenRegion{300, 700, 0, 0}));      // empty
+}
+
+void test_capture_status() {
+    std::printf("capture status\n");
+    using Clock = LogBuffer::Clock;
+    const Clock::time_point t0 = Clock::now();
+    const auto at = [&](double seconds) {
+        return t0 + std::chrono::duration_cast<Clock::duration>(
+                        std::chrono::duration<double>(seconds));
+    };
+    using State = CaptureStatus::State;
+    const auto issue_at = [&](double seconds, bool recovered) {
+        return std::optional<LogBuffer::CaptureIssue>(
+            LogBuffer::CaptureIssue{"ScreenCapture: AcquireNextFrame: DXGI_ERROR_ACCESS_LOST; "
+                                    "reinitializing",
+                                    at(seconds), recovered});
+    };
+
+    CHECK(capture_status(false, t0, at(1), issue_at(2, false), at(3)).state == State::stopped);
+    CHECK(capture_status(true, t0, std::nullopt, std::nullopt, at(0.5)).state == State::starting);
+    CHECK(capture_status(true, t0, at(4.8), std::nullopt, at(5)).state == State::running);
+    CaptureStatus status = capture_status(true, t0, at(2), std::nullopt, at(5));
+    CHECK(status.state == State::idle && approx(static_cast<float>(status.seconds), 3.0f));
+    CHECK(to_string(status) == "idle for 3 s");
+
+    // A problem after the last frame interrupts the capture...
+    status = capture_status(true, t0, at(2), issue_at(3, false), at(5));
+    CHECK(status.state == State::interrupted && approx(static_cast<float>(status.seconds), 2.0f));
+    CHECK(contains(status.issue, "ACCESS_LOST"));
+    CHECK(to_string(status) == "interrupted 2 s ago: " + status.issue);
+    // ...also before the first frame...
+    CHECK(capture_status(true, t0, std::nullopt, issue_at(1, false), at(5)).state ==
+          State::interrupted);
+    // ...until a frame arrives or force logs a recovery.
+    CHECK(capture_status(true, t0, at(4), issue_at(3, false), at(4.5)).state == State::running);
+    CHECK(capture_status(true, t0, at(2), issue_at(3, true), at(5)).state == State::idle);
+    // A problem from before this capture started is not this capture's.
+    CHECK(capture_status(true, at(1), std::nullopt, issue_at(0.5, false), at(2)).state ==
+          State::starting);
 }
 
 void test_log_buffer() {
@@ -297,6 +351,42 @@ void test_session(const std::filesystem::path& data, LogBuffer& log) {
     CHECK(session.model_generation() == 3);
     CHECK(session.process(frame, {320, 240}).detections.size() == 3);
 
+    // Target classes set live: the preset stays, and reads as modified.
+    session.select_preset("a-squares");  // game_a is running: applied at once
+    CHECK(session.take_region_request().has_value());
+    CHECK(session.preset() && !session.preset_modified());
+    result = session.process(frame, {320, 240});
+    session.set_target_classes(ClassFilter({0}));
+    CHECK(!session.is_current(result));
+    CHECK(session.preset_modified() && session.preset()->name == "a-squares");
+    CHECK(logged(log, "targets: circle (0)"));
+    // Anchor 1 scores class 0 at 0.60 and class 1 at 0.55: a circle now.
+    result = session.process(frame, {320, 240});
+    CHECK(result.detections.size() == 2);
+    for (const Detection& detection : result.detections) {
+        CHECK(detection.class_id == 0);
+    }
+    session.set_target_classes(ClassFilter({1}));  // back to the preset's
+    CHECK(!session.preset_modified());
+    session.tuning().iou = 0.6f;
+    CHECK(session.preset_modified());
+    session.tuning().iou = 0.5f;
+    CHECK(!session.preset_modified());
+    session.set_target_classes(ClassFilter());
+    CHECK(session.classes().all() && session.preset_modified());
+    CHECK(session.process(frame, {320, 240}).detections.size() == 3);
+    session.select_model("game_a");  // drops the preset
+    CHECK(!session.preset() && !session.preset_modified() && session.classes().all());
+
+    // A reloaded registry: the running model and its state stay.
+    session.replace_registry(models, std::vector<Preset>(presets.begin(), presets.begin() + 1));
+    CHECK(session.presets().size() == 1 && session.active()->entry.id == "game_a");
+    CHECK(logged(log, "registry: 3 models, 1 presets"));
+    session.select_preset("a-squares");
+    CHECK(contains(session.last_error(), "no preset 'a-squares'"));
+    session.replace_registry(models, presets);
+    session.clear_error();
+
     CHECK(!session.process(cv::Mat(), {0, 0}).ran);
 
     // Unknown names.
@@ -309,6 +399,136 @@ void test_session(const std::filesystem::path& data, LogBuffer& log) {
 
     // Destroyed while a build is running: joins the worker.
     session.select_model("game_b");
+}
+
+// A temporary folder, removed when the test ends.
+struct TempDir {
+    std::filesystem::path path;
+    TempDir() {
+        std::random_device random;
+        path = std::filesystem::temp_directory_path() /
+               ("force_app_test_" + std::to_string(random()));
+        std::filesystem::create_directories(path);
+    }
+    ~TempDir() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+};
+
+void write_file(const std::filesystem::path& path, const std::string& text) {
+    std::ofstream(path, std::ios::binary) << text;
+}
+
+void test_json_export(const std::filesystem::path& data, LogBuffer& log) {
+    std::printf("json export\n");
+    (void)log;
+    CHECK(json_quote("plain") == "\"plain\"");
+    CHECK(json_quote("a\"b\\c\nd\te") == "\"a\\\"b\\\\c\\nd\\te\"");
+    CHECK(json_quote(std::string("x\x01y")) == "\"xy\"");  // no short escape: dropped
+    CHECK(json_quote("caf\xC3\xA9") == "\"caf\xC3\xA9\"");  // UTF-8 stays raw
+
+    const std::vector<std::string> names = {"circle", "square"};
+    Preset preset = make_preset("a-custom", "game_a", Tuning{0.35f, 0.5f, 120}, ClassFilter({1}),
+                                names, true, ScreenRegion{10, 20, 640, 480});
+    CHECK(preset.target_classes && preset.target_classes->size() == 1 &&
+          (*preset.target_classes)[0].name == "square");
+    CHECK(to_json(preset) ==
+          "{ \"name\": \"a-custom\", \"model_id\": \"game_a\", \"target_classes\": "
+          "[\"square\"], \"conf\": 0.35, \"iou\": 0.5, \"max_distance\": 120, \"region\": "
+          "{ \"top\": 10, \"left\": 20, \"width\": 640, \"height\": 480 } }");
+    // By id: when asked, or when a name is missing or not unique.
+    Preset by_id = make_preset("a-ids", "game_a", Tuning{}, ClassFilter({0, 1}), names, false,
+                               std::nullopt);
+    CHECK(by_id.target_classes && (*by_id.target_classes)[0].id == 0 &&
+          (*by_id.target_classes)[0].name.empty());
+    Preset duplicate = make_preset("d", "game_a", Tuning{}, ClassFilter({0}), {"x", "x"}, true,
+                                   std::nullopt);
+    CHECK(duplicate.target_classes && (*duplicate.target_classes)[0].id == 0);
+    Preset all = make_preset("b \"quoted\" caf\xC3\xA9", "game_b", Tuning{}, ClassFilter(), {},
+                             true, std::nullopt);
+    CHECK(!all.target_classes && !all.region && all.max_distance == -1);
+
+    // What to_json() writes loads back through force-2's preset loader, and
+    // applies.
+    TempDir temp;
+    const std::vector<ModelEntry> models = load_models((data / "models.json").string());
+    write_file(temp.path / "presets.json", "{ \"presets\": [\n  " + to_json(preset) + ",\n  " +
+                                                to_json(by_id) + ",\n  " + to_json(all) +
+                                                "\n] }\n");
+    std::vector<Preset> loaded;
+    try {
+        loaded = load_presets((temp.path / "presets.json").string(), models);
+    } catch (const std::exception& e) {
+        std::printf("  load_presets: %s\n", e.what());
+    }
+    CHECK(loaded.size() == 3);
+    if (loaded.size() == 3) {
+        const Preset& custom = loaded[0];
+        CHECK(custom.name == "a-custom" && custom.model_id == "game_a");
+        CHECK(custom.target_classes && custom.target_classes->size() == 1 &&
+              (*custom.target_classes)[0].name == "square");
+        CHECK(custom.conf && approx(*custom.conf, 0.35f) && custom.iou && approx(*custom.iou, 0.5f));
+        CHECK(custom.max_distance == 120);
+        CHECK(custom.region && custom.region->top == 10 && custom.region->left == 20 &&
+              custom.region->width == 640 && custom.region->height == 480);
+        CHECK(loaded[1].target_classes && loaded[1].target_classes->size() == 2 &&
+              (*loaded[1].target_classes)[1].id == 1);
+        CHECK(loaded[2].name == all.name && !loaded[2].target_classes && !loaded[2].region);
+        CHECK(loaded[2].max_distance == -1);
+    }
+
+    DetectionSession session(models, loaded);
+    session.select_model("game_a");
+    CHECK(pump(session) == Outcome::Swapped);
+    session.select_preset("a-custom");
+    CHECK(session.preset() && session.classes().ids() == std::vector<int>{1});
+    CHECK(approx(session.tuning().conf, 0.35f) && session.tuning().max_distance == 120);
+
+    // A snapshot's JSON: valid, and every detection with its class name.
+    const FrameResult result = session.process(test_frame(), {320, 240});
+    CHECK(result.ran && result.detections.size() == 2 && result.target);
+    SnapshotInfo info;
+    info.time = "2026-12-20 10:00:00";
+    info.image = "snapshot.png";
+    info.region = ScreenRegion{100, 300, 640, 480};
+    info.reference_screen = {620, 340};
+    info.model_id = "game_a";
+    info.model_path = "C:\\models\\model_a.onnx";
+    info.preset = session.preset()->name;
+    info.tuning = session.tuning();
+    info.class_names = session.active()->detector->class_names();
+    const std::string json = snapshot_json(info, result);
+    write_file(temp.path / "snapshot.json", json);
+    try {
+        cv::FileStorage file((temp.path / "snapshot.json").string(),
+                             cv::FileStorage::READ | cv::FileStorage::FORMAT_JSON);
+        CHECK(file.isOpened());
+        CHECK(static_cast<std::string>(file["model"]["path"]) == info.model_path);
+        CHECK(static_cast<std::string>(file["preset"]) == "a-custom");
+        CHECK(static_cast<int>(file["region"]["left"]) == 300);
+        CHECK(static_cast<int>(file["radius"]) == 120);
+        const cv::FileNode detections = file["detections"];
+        CHECK(detections.isSeq() && detections.size() == 2);
+        if (detections.size() == 2) {
+            CHECK(static_cast<std::string>(detections[0]["class"]) == "square");
+            CHECK(static_cast<int>(detections[0]["box"][2]) > 0);
+            const cv::FileNode center = detections[0]["center"];
+            const cv::FileNode screen = detections[0]["center_screen"];
+            CHECK(static_cast<int>(screen[0]) == static_cast<int>(center[0]) + 300);
+            CHECK(static_cast<int>(screen[1]) == static_cast<int>(center[1]) + 100);
+        }
+        CHECK(static_cast<int>(file["target"]["center"][1]) == result.target->center.y);
+    } catch (const cv::Exception& e) {
+        std::printf("  cv::FileStorage: %s\n", e.what());
+        CHECK(false);
+    }
+    // No model, no target: those keys are left out rather than null.
+    FrameResult empty;
+    SnapshotInfo bare;
+    const std::string bare_json = snapshot_json(bare, empty);
+    CHECK(!contains(bare_json, "null") && !contains(bare_json, "\"model\"") &&
+          !contains(bare_json, "\"target\"") && contains(bare_json, "\"detections\": []"));
 }
 
 }  // namespace
@@ -324,7 +544,9 @@ int main(int argc, char** argv) {
     try {
         test_geometry();
         test_log_buffer();
+        test_capture_status();
         test_session(argv[1], *log);
+        test_json_export(argv[1], *log);
     } catch (const std::exception& e) {
         std::printf("FAIL: exception: %s\n", e.what());
         ++g_failures;

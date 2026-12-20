@@ -10,13 +10,18 @@ nothing in, any other application.
 
 | Path | Contents |
 | --- | --- |
-| `src/main.cpp` | Window, Direct3D 11 device, ImGui setup, the UI and the loop (Windows only) |
+| `src/main.cpp` | Command line, window, ImGui setup and the loop (Windows only) |
+| `src/app.hpp`, `.cpp` | `App`: the UI panels, capture, snapshots, and each frame's capture → detect step (Windows only) |
+| `src/graphics.hpp`, `.cpp` | The Direct3D 11 device and swap chain (Windows only) |
 | `src/preview_texture.hpp`, `.cpp` | Copies each captured frame into a dynamic D3D11 texture for `ImGui::Image` (Windows only) |
-| `src/session.hpp`, `.cpp` | `DetectionSession`: model and preset selection, the frame-boundary swap, `infer()` + `select_target()` per frame, the status fields (portable) |
-| `src/geometry.hpp`, `.cpp` | Screen ↔ capture-region coordinates, region centering, preview scaling (portable) |
+| `src/session.hpp`, `.cpp` | `DetectionSession`: model and preset selection, the frame-boundary swap, target classes, `infer()` + `select_target()` per frame, the status fields (portable) |
+| `src/capture_status.hpp`, `.cpp` | The capture state shown in the window: running, idle, interrupted (portable) |
+| `src/json_export.hpp`, `.cpp` | The JSON for **Copy as preset** and for snapshots (portable) |
+| `src/geometry.hpp`, `.cpp` | Screen ↔ capture-region coordinates, overlap, region centering, preview scaling (portable) |
 | `src/log_buffer.hpp`, `.cpp` | spdlog sink that keeps recent log lines for the window and spots force's capture-loss reports (portable) |
 | `tests/app_core_test.cpp` | Tests for the portable code, with small synthetic models |
 | `tests/data/`, `tests/make_test_models.py` | Those models, their `models.json`/`presets.json`, and the script that makes them |
+| `.github/workflows/windows.yml` | Windows build, tests and smoke run on GitHub Actions; uploads `force_app.exe` |
 | `external/force`, `external/force-2` | Git submodules |
 
 ## Getting the code
@@ -46,17 +51,25 @@ Once those branches merge, point the submodules at the merged commits
   for all three projects: `opencv4`, `spdlog`, and
   `imgui[win32-binding,dx11-binding]`. In manifest mode vcpkg reads only the
   top-level manifest, not the submodules' own `vcpkg.json` files.
-- ONNX Runtime, as described in force-2's README: extract a release
-  (`onnxruntime-win-x64-gpu-<version>.zip` for CUDA) and pass its folder as
-  `ONNXRUNTIME_ROOT`. For `"device": "cuda"` models, the CUDA and cuDNN versions
-  that release needs must be installed, with their DLLs on `PATH`.
+- ONNX Runtime: extract a release from
+  [its releases page](https://github.com/microsoft/onnxruntime/releases) and pass
+  its folder as `ONNXRUNTIME_ROOT`. For 1.32.0 the Windows packages are:
+  - `onnxruntime-win-x64-1.32.0.zip`: CPU only.
+  - `onnxruntime-win-x64-gpu_cuda12-1.32.0.zip`: CUDA 12. Use this one for a
+    GTX 10xx (Pascal) or older GPU: CUDA 13 no longer supports them.
+  - `onnxruntime-win-x64-gpu_cuda13-1.32.0.zip`: CUDA 13, for newer GPUs.
+
+  force-2's README names the GPU package `onnxruntime-win-x64-gpu-<version>.zip`;
+  1.32.0 has no package by that name. For `"device": "cuda"` models, install the
+  CUDA and cuDNN versions that ONNX Runtime's CUDA execution provider page lists
+  for that release, with their DLLs on `PATH`.
 
 ## Build
 
 ```powershell
 cmake -B build -S . `
   -DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake `
-  -DONNXRUNTIME_ROOT=C:/libs/onnxruntime-win-x64-gpu-1.32.0
+  -DONNXRUNTIME_ROOT=C:/libs/onnxruntime-win-x64-gpu_cuda12-1.32.0
 cmake --build build --config Release
 ctest --test-dir build -C Release        # app_core_test
 ```
@@ -68,6 +81,8 @@ ctest --test-dir build -C Release        # app_core_test
   `force_app.exe` and `app_core_test.exe`.
 - Without vcpkg's imgui, CMake fetches Dear ImGui v1.93.1 and builds its Win32
   and DX11 backends itself.
+- No Windows machine to build on: every push builds the app on GitHub
+  Actions, see [Windows CI](#windows-ci).
 - The portable part (`app_core`, `app_core_test`) also builds on Linux:
   `cmake -B build -S . -DONNXRUNTIME_ROOT=<onnxruntime-linux-x64-...>` and
   `cmake --build build --target app_core_test`. `force_app` and force's
@@ -86,6 +101,8 @@ ctest --test-dir build -C Release        # app_core_test
 | `--presets <file>` | Presets, default `presets.json`. The default file is optional: without it the app runs with no presets. A file named here must exist. |
 | `--model <id>` | Start building this model at startup. |
 | `--preset <name>` | Apply this preset at startup (building its model). Not with `--model`. |
+| `--capture` | Start capturing at startup. |
+| `--exit-after <s>` | Exit after `s` seconds, logging one summary line: loop iterations, frames captured and processed, model, preset, capture state, last result, errors. For smoke tests. |
 
 - With neither option, no model is loaded. Capture and preview work; nothing is
   detected until a model is chosen.
@@ -93,12 +110,13 @@ ctest --test-dir build -C Release        # app_core_test
   the loader's message (file, entry and field). The app still starts.
 - The app is a console program: the console shows the same log as the
   window's Log panel.
-- **Keep the app window outside the capture region.** The default region is
-  640×640 at the center of the primary monitor, and the window opens at
-  (100, 100), so it can overlap that region. Then the preview captures itself:
-  every frame differs, so `grab()` never reports a static screen, and the
-  detector sees its own overlay. Move the window to another monitor or
-  out of the region, or move the region.
+- **Keep the app window outside the capture region.** Inside it, the preview
+  captures itself: every frame differs, so `grab()` never reports a static
+  screen, and the detector sees its own overlay. The app opens on a second
+  monitor when there is one (capture is of the primary monitor), and shows a
+  warning whenever its window overlaps the capture region. On a single monitor,
+  the default 640×640 region at the center and the window overlap: move one of
+  them.
 
 ## The window
 
@@ -117,6 +135,9 @@ Duplication session). The line under the button shows:
 
 A `ScreenCapture` that cannot be created (for example a region outside the
 monitor) shows its error in red under the dropdowns. The app keeps running.
+
+A warning under the state line shows while this window overlaps the capture
+region (the region in use, or the one the next start will use).
 
 ### Model dropdown
 
@@ -150,12 +171,33 @@ Lists every preset in `presets.json` as `name  [model id]`. Choosing one:
   the sliders, and `region` moves the capture region (through
   `ScreenCapture::set_region()` while capturing). Fields it leaves out keep
   their current values.
+- `(edited)` after the preset's name: the sliders or the classes have been
+  changed since it was applied.
+
+**Reload** reads `models.json` and `presets.json` again, so edits to them need
+no restart. If either does not load, the error is shown and the lists in use
+stay. The running model and preset are not touched: to rebuild a model whose
+entry changed, choose it again.
 
 ### Detection
 
 `conf` and `iou` (0–1) and `max distance` (screen pixels, `auto` = −1 = half
 the frame's shorter side). They apply from the next frame, also to the frame
 already on screen. A preset overwrites them, and they can be changed after it.
+
+**All classes**, unchecked, lists the running model's classes with a checkbox
+each: only checked classes are reported. At least one stays checked (an empty
+filter means every class in force-2's `ClassFilter`). A preset or a model
+change replaces the selection.
+
+**Copy as preset** puts a `presets.json` entry with the current settings on
+the clipboard: the name typed next to it (default `<model id>-custom`), the
+model, the checked classes (by name, or by id for generated names), conf, iou,
+max distance, and with **with region** the capture region. Paste it into the
+`"presets"` list and press **Reload**. The app does not write `presets.json`
+itself: rewriting it would lose its formatting and any keys the loader does
+not know. The entry loads back through force-2's loader
+(`app_core_test` checks this).
 
 ### Capture region
 
@@ -187,9 +229,9 @@ active model [preset 'b-green' (model 'game_b')]: 'game_b' ("Game B", tests/data
 ### Errors and log
 
 Errors show in red under the dropdowns: a registry that did not load, the
-last failed build or preset, and capture errors (the last two with
-**Dismiss**). *Log* shows the last 500 log lines,
-from all threads.
+last failed build or preset, and capture, preview and snapshot errors (all but
+the first with **Dismiss**). The last copy, reload or snapshot is confirmed in
+green. *Log* shows the last 500 log lines, from all threads.
 
 ### Preview
 
@@ -198,6 +240,13 @@ class name, confidence), the target in red with a line from the reference
 point, and the reference point with the max-distance circle. The line above
 gives the frame size and position, the inference time, the detection count,
 and the target in both frame and screen coordinates.
+
+**Save snapshot** writes the frame as captured (no overlay) to
+`snapshots\snapshot-<date>-<time>-<n>.png` under the current folder, and next
+to it a `.json` with the time, region, model, preset, settings, reference point,
+and every detection and the target (class id and name, confidence, box, center
+in frame and screen coordinates). Useful for seeing why the model missed or
+misfired, and as material for retraining.
 
 ## The loop
 
@@ -216,6 +265,11 @@ thread. Each iteration:
    reference point changes, so the overlay always matches the current
    settings.
 4. Build the UI, render, `Present(1, 0)`.
+
+While the window is dragged or resized, Windows runs its own message loop and
+the app's loop stops; a timer runs steps 2–4 meanwhile, so the preview keeps
+updating. When the window moves to a monitor with another scale, the UI is
+rescaled.
 
 Pacing: `grab()` waits up to 8 ms for a new desktop frame and returns `false`
 on a static screen (and during force's backoff after an error). Vsync
@@ -243,25 +297,71 @@ Class names are always read from the active model
 (`active()->detector->class_names()`); the app keeps no copy. Labels are drawn
 only for a result made by the model currently active.
 
+## Windows CI
+
+`.github/workflows/windows.yml` runs on every push (except README-only changes)
+and on demand, on a GitHub-hosted `windows-latest` runner:
+
+1. Builds everything with MSVC and vcpkg, against ONNX Runtime 1.32.0 (CPU).
+2. Runs `app_core_test`.
+3. Smoke run: `force_app.exe --preset a-squares --capture --exit-after 8` with
+   the test models. That opens the window, creates the Direct3D 11 device
+   (WARP: runners have no GPU), runs a model build on the worker thread and the
+   capture → detect → draw loop, and exits. If Desktop Duplication does not work
+   on the runner's display, the summary line says so and the step still
+   passes; a crash or a hang fails it.
+4. Uploads `force-app-windows-x64` (kept 7 days): `force_app.exe`, the DLLs it
+   needs, and the test models.
+
+Each step's result also appears as an annotation on the commit's check, and a
+failure adds the failing lines.
+
+The first run builds OpenCV and the other vcpkg packages from source, which
+takes an hour or more; later runs reuse vcpkg's binary cache from the Actions
+cache. The repository is private, so runs use the account's GitHub Actions
+minutes, and Windows minutes count double.
+
+To use the uploaded build on a Windows machine:
+
+- Download it from the run's page (Actions → windows → the run → Artifacts)
+  and unzip it.
+- Install the Microsoft Visual C++ 2015–2022 Redistributable (x64) if the
+  machine does not have it.
+- `force_app.exe --models test-data\models.json --presets test-data\presets.json --preset a-squares --capture`
+  checks the plumbing. The test models ignore the pixels and always report the
+  same boxes.
+- For a real model, write a `models.json` for it (format in force-2's README).
+- For CUDA, the build is linked against the CPU package, which has the same
+  API. Replacing `onnxruntime.dll` and `onnxruntime_providers_shared.dll` with
+  those from the `gpu_cuda12` (or `gpu_cuda13`) package, adding its
+  `onnxruntime_providers_cuda.dll`, installing CUDA and cuDNN and setting
+  `"device": "cuda"` should work; it has not been tried.
+
 ## What was checked, and what needs a Windows run
 
 Checked in a Linux environment (no Windows, no GPU, no display):
 
-- `app_core_test`: **164 checks pass**, built with `-Wall -Wextra -Wpedantic`
+- `app_core_test`: **233 checks pass**, built with `-Wall -Wextra -Wpedantic`
   and no warnings, and again under ThreadSanitizer with no reports. It runs
   force-2's real `OnnxDetector` and `ModelSwitcher` (ONNX Runtime, CPU) on
-  synthetic models: model swaps, same-model and cross-model presets, failed
-  builds (model and preset) that keep the current model, latest-wins and
-  cancel, destroying the session during a build, the status fields and log
-  line, and the screen-to-frame conversion.
+  synthetic models:
+  - model swaps, same-model and cross-model presets, failed builds (model and
+    preset) that keep the current model, latest-wins and cancel, destroying the
+    session during a build;
+  - live target classes and the `(edited)` state, registry reload;
+  - the status fields and log line, the screen-to-frame conversion, the
+    window/region overlap test, the capture state (running, idle, interrupted,
+    recovered);
+  - **Copy as preset** JSON loading back through force-2's `load_presets()` and
+    applying; snapshot JSON parsed back with `cv::FileStorage`.
 - Windows cross-compile (MinGW-w64, `-Wall -Wextra -Wpedantic`): CMake
   configures the full Windows build (force, force-2, ImGui fetched, the app)
-  and every object compiles: `main.cpp`, `preview_texture.cpp`, the app core,
-  force's `capture.cpp`, force-2's sources, ImGui and its Win32/DX11 backends.
-  The link was attempted against stand-in OpenCV and ONNX Runtime libraries
-  (no Windows builds of those are available here). Its only unresolved symbols
-  were OpenCV's and ONNX Runtime's. All Direct3D 11, DXGI, DWM and Win32
-  symbols resolved.
+  and every object compiles with no warnings: the app's sources, force's
+  `capture.cpp`, force-2's sources, ImGui and its Win32/DX11 backends. The link
+  was attempted against stand-in OpenCV and ONNX Runtime libraries (no Windows
+  builds of those are available here). Its only unresolved symbols were
+  OpenCV's and ONNX Runtime's. All Direct3D 11, DXGI, DWM and Win32 symbols
+  resolved.
 
 Not run here; these need Windows:
 

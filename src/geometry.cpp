@@ -9,6 +9,14 @@ bool operator==(const ScreenRegion& lhs, const ScreenRegion& rhs) {
 
 bool operator!=(const ScreenRegion& lhs, const ScreenRegion& rhs) { return !(lhs == rhs); }
 
+bool overlaps(const ScreenRegion& a, const ScreenRegion& b) {
+    if (a.width <= 0 || a.height <= 0 || b.width <= 0 || b.height <= 0) {
+        return false;
+    }
+    return a.left < b.left + b.width && b.left < a.left + a.width && a.top < b.top + b.height &&
+           b.top < a.top + a.height;
+}
+
 cv::Point screen_to_frame(cv::Point screen, const ScreenRegion& region) {
     return {screen.x - region.left, screen.y - region.top};
 }

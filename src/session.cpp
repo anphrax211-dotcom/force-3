@@ -25,6 +25,34 @@ bool operator!=(const Tuning& lhs, const Tuning& rhs) { return !(lhs == rhs); }
 DetectionSession::DetectionSession(std::vector<ModelEntry> models, std::vector<Preset> presets)
     : models_(std::move(models)), presets_(std::move(presets)) {}
 
+void DetectionSession::replace_registry(std::vector<ModelEntry> models,
+                                        std::vector<Preset> presets) {
+    models_ = std::move(models);
+    presets_ = std::move(presets);
+    spdlog::info("registry: {} models, {} presets", models_.size(), presets_.size());
+}
+
+void DetectionSession::set_target_classes(ClassFilter classes) {
+    if (classes.ids() == classes_.ids()) {
+        return;
+    }
+    classes_ = std::move(classes);
+    ++settings_version_;
+    spdlog::info("targets: {}",
+                 ::describe(classes_, active_ ? active_->detector->class_names()
+                                              : std::vector<std::string>()));  // model_registry.hpp
+}
+
+bool DetectionSession::preset_modified() const {
+    if (!preset_) {
+        return false;
+    }
+    return classes_.ids() != preset_classes_.ids() ||
+           (preset_->conf && *preset_->conf != tuning_.conf) ||
+           (preset_->iou && *preset_->iou != tuning_.iou) ||
+           (preset_->max_distance && *preset_->max_distance != tuning_.max_distance);
+}
+
 void DetectionSession::select_model(const std::string& id) {
     clear_error();
     const ModelEntry* entry = find_model(models_, id);
@@ -202,6 +230,7 @@ void DetectionSession::drop_pending(const std::string& replaced_by) {
 
 void DetectionSession::apply_preset(const Preset& preset, ClassFilter classes) {
     preset_ = preset;
+    preset_classes_ = classes;
     classes_ = std::move(classes);
     if (preset.conf) {
         tuning_.conf = *preset.conf;
@@ -221,6 +250,7 @@ void DetectionSession::apply_preset(const Preset& preset, ClassFilter classes) {
 
 void DetectionSession::clear_preset() {
     preset_.reset();
+    preset_classes_ = ClassFilter();
     classes_ = ClassFilter();
     ++settings_version_;
 }

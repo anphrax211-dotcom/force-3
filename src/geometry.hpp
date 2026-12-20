@@ -18,6 +18,10 @@ struct ScreenRegion {
 bool operator==(const ScreenRegion& lhs, const ScreenRegion& rhs);
 bool operator!=(const ScreenRegion& lhs, const ScreenRegion& rhs);
 
+// Whether two rectangles share at least one pixel. An empty one overlaps
+// nothing.
+bool overlaps(const ScreenRegion& a, const ScreenRegion& b);
+
 // A frame captured from `region` starts at the region's top-left corner:
 // frame pixel (0, 0) is screen pixel (region.left, region.top). That holds
 // when the region is clipped at the monitor's right or bottom edge too, since

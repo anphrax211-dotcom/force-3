@@ -55,8 +55,12 @@ endfunction()
 # Model and preset selection, the frame-boundary swap and per-frame
 # detection (DetectionSession), coordinate helpers and the log buffer.
 add_library(app_core STATIC
+    src/capture_status.cpp
+    src/capture_status.hpp
     src/geometry.cpp
     src/geometry.hpp
+    src/json_export.cpp
+    src/json_export.hpp
     src/log_buffer.cpp
     src/log_buffer.hpp
     src/session.cpp
@@ -93,7 +97,14 @@ if(WIN32)
         add_library(imgui::imgui ALIAS imgui_fetched)
     endif()
 
+    # cv::imwrite, for snapshots.
+    find_package(OpenCV REQUIRED COMPONENTS core imgcodecs)
+
     add_executable(force_app
+        src/app.cpp
+        src/app.hpp
+        src/graphics.cpp
+        src/graphics.hpp
         src/main.cpp
         src/preview_texture.cpp
         src/preview_texture.hpp
@@ -102,6 +113,7 @@ if(WIN32)
         app_core
         screen_capture
         imgui::imgui
+        ${OpenCV_LIBS}
         # The ImGui backends' system libraries: vcpkg's imgui does not link them.
         d3d11
         d3dcompiler
