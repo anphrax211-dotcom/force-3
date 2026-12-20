@@ -1,14 +1,13 @@
 #include "app.hpp"
 
 #include "json_export.hpp"
+#include "theme.hpp"
 
 #include "model_registry.hpp"
 
 #include <imgui.h>
 #include <opencv2/imgcodecs.hpp>
 #include <spdlog/spdlog.h>
-
-#include <dwmapi.h>
 
 #include <algorithm>
 #include <cfloat>
@@ -36,26 +35,6 @@ constexpr int kDefaultRegionSize = 640;
 // Preview images are scaled up to at most this factor to fill the panel.
 constexpr float kMaxPreviewScale = 2.0f;
 
-const ImVec4 kErrorColor(1.0f, 0.4f, 0.4f, 1.0f);
-const ImVec4 kWarningColor(1.0f, 0.75f, 0.3f, 1.0f);
-const ImVec4 kGoodColor(0.5f, 0.9f, 0.5f, 1.0f);
-const ImVec4 kDimColor(0.6f, 0.6f, 0.6f, 1.0f);
-const ImU32 kDetectionColor = IM_COL32(0, 210, 0, 255);
-const ImU32 kTargetColor = IM_COL32(255, 60, 60, 255);
-const ImU32 kReferenceColor = IM_COL32(255, 220, 0, 255);
-
-CaptureRegion to_capture(const ScreenRegion& region) {
-    CaptureRegion out;
-    out.top = region.top;
-    out.left = region.left;
-    out.width = region.width;
-    out.height = region.height;
-    return out;
-}
-
-ScreenRegion from_capture(const CaptureRegion& region) {
-    return ScreenRegion{region.top, region.left, region.width, region.height};
-}
 
 std::string region_text(const ScreenRegion& region) {
     return std::to_string(region.width) + "x" + std::to_string(region.height) + " at (" +
@@ -72,7 +51,7 @@ std::string quoted(const std::string& text) { return "'" + text + "'"; }
 void table_row(const char* label, const std::string& value) {
     ImGui::TableNextRow();
     ImGui::TableNextColumn();
-    ImGui::TextColored(kDimColor, "%s", label);
+    ImGui::TextColored(palette().dim, "%s", label);
     ImGui::TableNextColumn();
     ImGui::TextWrapped("%s", value.c_str());
 }
@@ -86,19 +65,21 @@ void colored_text(const ImVec4& color, const std::string& text) {
 
 std::tm local_time(std::time_t time) {
     std::tm local{};
+#ifdef _WIN32
     localtime_s(&local, &time);
+#else
+    localtime_r(&time, &local);
+#endif
     return local;
 }
 
 }  // namespace
 
-App::App(DetectionSession& session, LogBuffer& log, ID3D11Device* device,
-         ID3D11DeviceContext* context, HWND hwnd, float ui_scale, RegistryFiles files,
-         std::string registry_error)
+App::App(DetectionSession& session, LogBuffer& log, Platform& platform, float ui_scale,
+         RegistryFiles files, std::string registry_error)
     : session_(session),
       log_(log),
-      preview_(device, context),
-      hwnd_(hwnd),
+      platform_(platform),
       ui_scale_(ui_scale),
       files_(std::move(files)),
       registry_error_(std::move(registry_error)) {
@@ -122,11 +103,11 @@ void App::update() {
     if (capture_ && capture_->grab(grabbed_)) {
         std::swap(frame_, grabbed_);
         ++frames_captured_;
-        frame_region_ = from_capture(capture_->get_region());
+        frame_region_ = capture_->region();
         last_frame_time_ = Clock::now();
         count_frame();
         new_frame = true;
-        if (!preview_.upload(frame_)) {
+        if (!platform_.upload_preview(frame_)) {
             app_error_ = "the preview texture could not be updated (see the log)";
         }
     }
@@ -201,12 +182,13 @@ std::string App::summary(double seconds, std::uint64_t iterations) const {
 // ---- State ---------------------------------------------------------------
 
 cv::Size App::desktop_size() const {
-    if (capture_ && capture_->get_desktop_width() > 0) {
-        return {capture_->get_desktop_width(), capture_->get_desktop_height()};
+    if (capture_) {
+        const cv::Size size = capture_->desktop_size();
+        if (size.width > 0) {
+            return size;
+        }
     }
-    // The process is DPI aware, so these are physical pixels, as Desktop
-    // Duplication's.
-    return {::GetSystemMetrics(SM_CXSCREEN), ::GetSystemMetrics(SM_CYSCREEN)};
+    return platform_.desktop_size();
 }
 
 // The screen point targets are measured from: the primary monitor's center,
@@ -228,31 +210,14 @@ CaptureStatus App::status() const {
 }
 
 ScreenRegion App::region_in_use() const {
-    return capture_ ? from_capture(capture_->get_region()) : region_edit_;
-}
-
-std::optional<ScreenRegion> App::window_rect() const {
-    if (::IsIconic(hwnd_)) {
-        return std::nullopt;
-    }
-    // The visible frame, without the invisible resize borders GetWindowRect
-    // includes. Physical pixels (the process is DPI aware), in desktop
-    // coordinates: the primary monitor's top-left corner is (0, 0), as for
-    // capture regions.
-    RECT rect{};
-    if (FAILED(::DwmGetWindowAttribute(hwnd_, DWMWA_EXTENDED_FRAME_BOUNDS, &rect,
-                                       sizeof(rect))) &&
-        !::GetWindowRect(hwnd_, &rect)) {
-        return std::nullopt;
-    }
-    return ScreenRegion{rect.top, rect.left, rect.right - rect.left, rect.bottom - rect.top};
+    return capture_ ? capture_->region() : region_edit_;
 }
 
 // ---- Actions -------------------------------------------------------------
 
 void App::start_capture() {
     try {
-        capture_ = std::make_unique<ScreenCapture>(to_capture(region_edit_), kGrabTimeoutMs);
+        capture_ = platform_.start_capture(region_edit_, kGrabTimeoutMs);
         capture_started_ = Clock::now();
         last_frame_time_.reset();
         app_error_.clear();
@@ -267,7 +232,7 @@ void App::stop_capture() {
     delivered_fps_ = 0.0;
 }
 
-// Through ScreenCapture::set_region() while capturing; otherwise kept for the
+// Through the capture's set_region() while capturing; otherwise kept for the
 // next start.
 void App::apply_region(const ScreenRegion& region) {
     region_edit_ = region;
@@ -275,12 +240,12 @@ void App::apply_region(const ScreenRegion& region) {
         return;
     }
     try {
-        capture_->set_region(to_capture(region));
+        capture_->set_region(region);
         app_error_.clear();
     } catch (const std::exception& e) {
         app_error_ = std::string("region ") + region_text(region) + " rejected: " + e.what();
         spdlog::error("{}", app_error_);
-        region_edit_ = from_capture(capture_->get_region());
+        region_edit_ = capture_->region();
     }
 }
 
@@ -404,32 +369,33 @@ void App::draw_capture_controls() {
     const CaptureStatus state = status();
     switch (state.state) {
         case CaptureStatus::State::stopped:
-            ImGui::TextColored(kDimColor, "Capture stopped");
+            ImGui::TextColored(palette().dim, "Capture stopped");
             break;
         case CaptureStatus::State::starting:
             ImGui::Text("Capture starting...");
             break;
         case CaptureStatus::State::interrupted:
-            ImGui::TextColored(kWarningColor, "Capture interrupted %.0f s ago; force is retrying:",
-                               state.seconds);
-            colored_text(kWarningColor, state.issue);
+            ImGui::TextColored(palette().warning,
+                               "Capture interrupted %.0f s ago; force is retrying:", state.seconds);
+            colored_text(palette().warning, state.issue);
             break;
         case CaptureStatus::State::idle:
-            ImGui::TextColored(kGoodColor, "Capturing; nothing changed in the region for %.0f s",
+            ImGui::TextColored(palette().good,
+                               "Capturing; nothing changed in the region for %.0f s",
                                state.seconds);
             break;
         case CaptureStatus::State::running:
-            ImGui::TextColored(kGoodColor, "Capturing: %.0f frames/s, wait %.1f ms, copy %.1f ms",
-                               delivered_fps_, capture_->get_avg_wait_ms(),
-                               capture_->get_avg_copy_ms());
+            ImGui::TextColored(palette().good,
+                               "Capturing: %.0f frames/s, wait %.1f ms, copy %.1f ms",
+                               delivered_fps_, capture_->avg_wait_ms(), capture_->avg_copy_ms());
             break;
     }
 
     // The preview inside the captured region captures itself: every frame
     // differs, and the detector sees its own overlay.
-    const std::optional<ScreenRegion> window = window_rect();
+    const std::optional<ScreenRegion> window = platform_.window_rect();
     if (window && overlaps(*window, region_in_use())) {
-        colored_text(kWarningColor,
+        colored_text(palette().warning,
                      capture_ ? "This window overlaps the capture region, so the preview "
                                 "captures itself. Move the window off the region (or to another "
                                 "monitor), or move the region."
@@ -483,11 +449,15 @@ void App::draw_model_controls() {
     if (ImGui::Button("Reload")) {
         reload_registry();
     }
+    ImGui::SetItemTooltip("Read %s and %s again", files_.models.c_str(),
+                          files_.presets.c_str());
     ImGui::SameLine();
-    ImGui::TextColored(kDimColor, "%s, %s", files_.models.c_str(), files_.presets.c_str());
+    ImGui::TextColored(palette().dim, "%s, %s",
+                       std::filesystem::path(files_.models).filename().string().c_str(),
+                       std::filesystem::path(files_.presets).filename().string().c_str());
 
     if (const std::optional<DetectionSession::Pending>& pending = session_.pending()) {
-        ImGui::TextColored(kWarningColor, "Building %s (%.1f s); %s keeps running",
+        ImGui::TextColored(palette().warning, "Building %s (%.1f s); %s keeps running",
                            pending->what.c_str(), seconds_since(pending->since),
                            active ? quoted(active->entry.id).c_str() : "nothing");
     }
@@ -504,17 +474,17 @@ void App::draw_errors() {
         return dismiss;
     };
     if (!registry_error_.empty()) {
-        colored_text(kErrorColor, registry_error_);
+        colored_text(palette().error, registry_error_);
     }
     // A failed build: the current model keeps running.
     if (!session_.last_error().empty() &&
-        line_with_dismiss("session", kErrorColor, session_.last_error())) {
+        line_with_dismiss("session", palette().error, session_.last_error())) {
         session_.clear_error();
     }
-    if (!app_error_.empty() && line_with_dismiss("app", kErrorColor, app_error_)) {
+    if (!app_error_.empty() && line_with_dismiss("app", palette().error, app_error_)) {
         app_error_.clear();
     }
-    if (!notice_.empty() && line_with_dismiss("notice", kGoodColor, notice_)) {
+    if (!notice_.empty() && line_with_dismiss("notice", palette().good, notice_)) {
         notice_.clear();
     }
 }
@@ -530,7 +500,7 @@ void App::draw_tuning() {
     ImGui::SliderInt("max distance", &tuning.max_distance, -1,
                      std::max(desktop.width, desktop.height),
                      tuning.max_distance < 0 ? "auto" : "%d px", ImGuiSliderFlags_AlwaysClamp);
-    ImGui::TextColored(kDimColor, "max distance -1 (auto): half the shorter side of the frame");
+    colored_text(palette().dim, "max distance -1 (auto): half the shorter side of the frame");
     draw_classes();
 
     const ActiveModel* active = session_.active();
@@ -610,7 +580,7 @@ void App::draw_region_controls() {
         return;
     }
     const cv::Size desktop = desktop_size();
-    ImGui::TextColored(kDimColor, "Primary monitor: %dx%d", desktop.width, desktop.height);
+    ImGui::TextColored(palette().dim, "Primary monitor: %dx%d", desktop.width, desktop.height);
     ImGui::InputInt("left", &region_edit_.left);
     ImGui::InputInt("top", &region_edit_.top);
     ImGui::InputInt("width", &region_edit_.width);
@@ -629,9 +599,9 @@ void App::draw_region_controls() {
                                      cv::Size(region_edit_.width, region_edit_.height), desktop));
     }
     if (capture_) {
-        const ScreenRegion active = from_capture(capture_->get_region());
-        ImGui::TextColored(active == region_edit_ ? kDimColor : kWarningColor, "Capturing %s%s",
-                           region_text(active).c_str(),
+        const ScreenRegion active = capture_->region();
+        ImGui::TextColored(active == region_edit_ ? palette().dim : palette().warning,
+                           "Capturing %s%s", region_text(active).c_str(),
                            active == region_edit_ ? "" : " (edits not applied)");
     }
 
@@ -641,12 +611,14 @@ void App::draw_region_controls() {
         ImGui::InputInt2("x, y (screen px)", reference_xy_);
     }
     const cv::Point reference = reference_screen();
-    ImGui::TextColored(kDimColor, "Targets are measured from screen (%d, %d)%s", reference.x,
-                       reference.y, custom_reference_ ? "" : ", the monitor's center");
+    colored_text(palette().dim, "Targets are measured from screen (" +
+                                    std::to_string(reference.x) + ", " +
+                                    std::to_string(reference.y) + ")" +
+                                    (custom_reference_ ? "" : ", the monitor's center"));
     if (!frame_.empty()) {
         const cv::Point in_frame = screen_to_frame(reference, frame_region_);
         if (!cv::Rect(0, 0, frame_.cols, frame_.rows).contains(in_frame)) {
-            ImGui::TextColored(kWarningColor,
+            ImGui::TextColored(palette().warning,
                                "The reference point is outside the captured region");
         }
     }
@@ -659,10 +631,14 @@ void App::draw_status() {
     }
     const std::optional<ActiveFields> fields = session_.active_fields();
     if (!fields) {
-        ImGui::TextColored(kDimColor, "No model loaded: pick a model or a preset.");
+        ImGui::TextColored(palette().dim, "No model loaded: pick a model or a preset.");
         return;
     }
     if (ImGui::BeginTable("active", 2, ImGuiTableFlags_SizingFixedFit)) {
+        // The values wrap, so their column must take the remaining width: a
+        // fitted column would shrink to nothing around wrapped text.
+        ImGui::TableSetupColumn("label", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch);
         table_row("id", fields->id + " (\"" + fields->name + "\")");
         table_row("path", fields->path);
         table_row("input size", fields->input);
@@ -691,9 +667,9 @@ void App::draw_log() {
                       ImGuiWindowFlags_HorizontalScrollbar);
     const bool at_bottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY();
     for (const LogBuffer::Entry& entry : log_.entries()) {
-        const ImVec4 color = entry.level >= spdlog::level::err    ? kErrorColor
-                             : entry.level == spdlog::level::warn ? kWarningColor
-                                                                  : kDimColor;
+        const ImVec4 color = entry.level >= spdlog::level::err    ? palette().error
+                             : entry.level == spdlog::level::warn ? palette().warning
+                                                                  : palette().dim;
         ImGui::TextColored(color, "%s %s", entry.time.c_str(), entry.text.c_str());
     }
     const std::uint64_t received = log_.received();
@@ -705,8 +681,9 @@ void App::draw_log() {
 }
 
 void App::draw_preview() {
-    if (frame_.empty() || preview_.view() == nullptr) {
-        ImGui::TextColored(kDimColor, capture_ ? "Waiting for the first frame..."
+    const ImTextureID texture = platform_.preview_texture();
+    if (frame_.empty() || texture == ImTextureID{}) {
+        ImGui::TextColored(palette().dim, capture_ ? "Waiting for the first frame..."
                                                : "Start the capture to see the preview.");
         return;
     }
@@ -751,8 +728,7 @@ void App::draw_preview() {
     const ImVec2 top_left(cursor.x + layout.origin.x, cursor.y + layout.origin.y);
     const ImVec2 bottom_right(top_left.x + layout.size.width, top_left.y + layout.size.height);
     ImGui::SetCursorScreenPos(top_left);
-    ImGui::Image(static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(preview_.view())),
-                 ImVec2(layout.size.width, layout.size.height));
+    ImGui::Image(texture, ImVec2(layout.size.width, layout.size.height));
 
     // Overlays, in frame coordinates scaled onto the image.
     const auto map = [&](cv::Point2f point) {
@@ -763,12 +739,12 @@ void App::draw_preview() {
 
     const ImVec2 reference = map(cv::Point2f(result_.reference));
     draw->AddCircle(reference, static_cast<float>(result_.max_distance) * layout.scale,
-                    kReferenceColor, 0, 1.5f);
+                    palette().reference, 0, 1.5f);
     const float arm = 8.0f * ui_scale_;
     draw->AddLine(ImVec2(reference.x - arm, reference.y), ImVec2(reference.x + arm, reference.y),
-                  kReferenceColor, 1.5f);
+                  palette().reference, 1.5f);
     draw->AddLine(ImVec2(reference.x, reference.y - arm), ImVec2(reference.x, reference.y + arm),
-                  kReferenceColor, 1.5f);
+                  palette().reference, 1.5f);
 
     // Names from the model that produced the result: after a swap the held
     // frame is processed again before it is drawn, so they match.
@@ -781,7 +757,7 @@ void App::draw_preview() {
         const cv::Rect& box = detection.bbox;
         const ImVec2 box_min = map(cv::Point2f(box.tl()));
         const ImVec2 box_max = map(cv::Point2f(box.br()));
-        draw->AddRect(box_min, box_max, kDetectionColor, 0.0f, 0, 2.0f);
+        draw->AddRect(box_min, box_max, palette().detection, 0.0f, 0, 2.0f);
 
         const bool named = names && detection.class_id >= 0 &&
                            static_cast<std::size_t>(detection.class_id) < names->size();
@@ -794,17 +770,17 @@ void App::draw_preview() {
         const ImVec2 text_size = ImGui::CalcTextSize(label);
         const ImVec2 label_min(box_min.x, box_min.y - text_size.y - 2.0f);
         draw->AddRectFilled(label_min, ImVec2(label_min.x + text_size.x + 4.0f, box_min.y),
-                            kDetectionColor);
-        draw->AddText(ImVec2(label_min.x + 2.0f, label_min.y + 1.0f), IM_COL32(0, 0, 0, 255),
-                      label);
+                            palette().detection);
+        draw->AddText(ImVec2(label_min.x + 2.0f, label_min.y + 1.0f),
+                      palette().detection_label_text, label);
     }
     if (result_.target) {
         const cv::Rect& box = result_.target->bbox;
-        draw->AddRect(map(cv::Point2f(box.tl())), map(cv::Point2f(box.br())), kTargetColor, 0.0f,
-                      0, 3.0f);
+        draw->AddRect(map(cv::Point2f(box.tl())), map(cv::Point2f(box.br())), palette().target,
+                      0.0f, 0, 3.0f);
         const ImVec2 center = map(cv::Point2f(result_.target->center));
-        draw->AddLine(reference, center, kTargetColor, 2.0f);
-        draw->AddCircleFilled(center, 4.0f * ui_scale_, kTargetColor);
+        draw->AddLine(reference, center, palette().target, 2.0f);
+        draw->AddCircleFilled(center, 4.0f * ui_scale_, palette().target);
     }
     draw->PopClipRect();
 }

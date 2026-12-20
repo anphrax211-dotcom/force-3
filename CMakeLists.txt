@@ -69,11 +69,20 @@ add_library(app_core STATIC
 target_include_directories(app_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(app_core PUBLIC detector)
 
-# --- The app (Windows) ------------------------------------------------------
-if(WIN32)
-    # Dear ImGui with the Win32 and Direct3D 11 backends: vcpkg's
-    # imgui[win32-binding,dx11-binding] (vcpkg.json), else fetched.
-    find_package(imgui CONFIG QUIET)
+# --- The UI ---------------------------------------------------------------
+# App (the window's contents), the theme and the Platform interface are
+# portable. The Windows app implements Platform with force's capture and
+# Direct3D 11; ui_shot implements it with a still image and OpenGL, to render
+# the window to a PNG on Linux.
+option(FORCE_APP_BUILD_UI_SHOT
+       "Build ui_shot, which renders the app's window to a PNG (Linux: X11 and OpenGL)" OFF)
+
+if(WIN32 OR FORCE_APP_BUILD_UI_SHOT)
+    # Dear ImGui: on Windows vcpkg's imgui[win32-binding,dx11-binding]
+    # (vcpkg.json), else fetched with the backends this platform needs.
+    if(WIN32)
+        find_package(imgui CONFIG QUIET)
+    endif()
     if(NOT imgui_FOUND)
         message(STATUS "imgui package not found: fetching it with FetchContent")
         FetchContent_Declare(
@@ -83,37 +92,60 @@ if(WIN32)
             GIT_SHALLOW    TRUE
         )
         FetchContent_MakeAvailable(imgui)
+        if(WIN32)
+            set(imgui_backends
+                ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
+                ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp)
+        else()
+            set(imgui_backends ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp)
+        endif()
         add_library(imgui_fetched STATIC
             ${imgui_SOURCE_DIR}/imgui.cpp
             ${imgui_SOURCE_DIR}/imgui_draw.cpp
             ${imgui_SOURCE_DIR}/imgui_tables.cpp
             ${imgui_SOURCE_DIR}/imgui_widgets.cpp
             ${imgui_SOURCE_DIR}/imgui_demo.cpp
-            ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
-            ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp
+            ${imgui_backends}
         )
         target_include_directories(imgui_fetched PUBLIC
             ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+        if(NOT WIN32)
+            # The OpenGL 3 backend loads GL itself; it needs dlopen().
+            target_link_libraries(imgui_fetched PUBLIC ${CMAKE_DL_LIBS})
+        endif()
         add_library(imgui::imgui ALIAS imgui_fetched)
     endif()
 
     # cv::imwrite, for snapshots.
-    find_package(OpenCV REQUIRED COMPONENTS core imgcodecs)
+    find_package(OpenCV REQUIRED COMPONENTS core imgcodecs imgproc)
 
-    add_executable(force_app
+    add_library(app_ui STATIC
         src/app.cpp
         src/app.hpp
+        src/platform.hpp
+        src/theme.cpp
+        src/theme.hpp
+    )
+    target_link_libraries(app_ui PUBLIC app_core imgui::imgui ${OpenCV_LIBS})
+endif()
+
+# --- The app (Windows) ------------------------------------------------------
+if(WIN32)
+    add_executable(force_app
         src/graphics.cpp
         src/graphics.hpp
         src/main.cpp
         src/preview_texture.cpp
         src/preview_texture.hpp
+        src/win32_platform.cpp
+        src/win32_platform.hpp
     )
     target_link_libraries(force_app PRIVATE
-        app_core
+        app_ui
         screen_capture
+        # Before the system libraries its backends use, for single-pass
+        # linkers (MinGW).
         imgui::imgui
-        ${OpenCV_LIBS}
         # The ImGui backends' system libraries: vcpkg's imgui does not link them.
         d3d11
         d3dcompiler
@@ -124,6 +156,15 @@ if(WIN32)
     # app does not depend on that.
     target_compile_definitions(force_app PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
     copy_onnxruntime_dlls(force_app)
+endif()
+
+# --- ui_shot (Linux) --------------------------------------------------------
+if(FORCE_APP_BUILD_UI_SHOT AND NOT WIN32)
+    # libGL also provides the GLX functions.
+    find_package(OpenGL REQUIRED)
+    find_package(X11 REQUIRED)
+    add_executable(ui_shot tools/ui_shot.cpp)
+    target_link_libraries(ui_shot PRIVATE app_ui OpenGL::GL X11::X11)
 endif()
 
 # --- Tests ------------------------------------------------------------------

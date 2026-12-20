@@ -18,6 +18,8 @@
 #include "graphics.hpp"
 #include "log_buffer.hpp"
 #include "session.hpp"
+#include "theme.hpp"
+#include "win32_platform.hpp"
 
 #include "model_registry.hpp"
 
@@ -203,20 +205,6 @@ HMONITOR choose_monitor() {
     return ::MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
 }
 
-// The default style scaled for `scale`. Rebuilt from scratch on a DPI
-// change, since ScaleAllSizes() multiplies the current sizes.
-void apply_style(float scale) {
-    ImGuiStyle style;
-    ImGui::StyleColorsDark(&style);
-    style.ScaleAllSizes(scale);
-#if IMGUI_VERSION_NUM >= 19200
-    style.FontScaleDpi = scale;
-#else
-    ImGui::GetIO().FontGlobalScale = scale;
-#endif
-    ImGui::GetStyle() = style;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -291,20 +279,22 @@ int main(int argc, char** argv) {
         ImGuiIO& io = ImGui::GetIO();
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
         io.IniFilename = nullptr;
-        apply_style(ui_scale);
+        apply_theme(ui_scale);
         ImGui_ImplWin32_Init(hwnd);
         ImGui_ImplDX11_Init(graphics.device.Get(), graphics.context.Get());
 
         {
             // Destroyed before the graphics device and ImGui: the session
-            // joins ModelSwitcher's worker, the app releases its texture.
+            // joins ModelSwitcher's worker, the platform releases the
+            // preview texture.
             DetectionSession session(std::move(models), std::move(presets));
             if (!options.preset_name.empty()) {
                 session.select_preset(options.preset_name);
             } else if (!options.model_id.empty()) {
                 session.select_model(options.model_id);
             }
-            App app(session, *log, graphics.device.Get(), graphics.context.Get(), hwnd, ui_scale,
+            Win32Platform platform(graphics.device.Get(), graphics.context.Get(), hwnd);
+            App app(session, *log, platform, ui_scale,
                     RegistryFiles{options.models_path, options.presets_path,
                                   options.presets_given},
                     registry_error);
@@ -355,7 +345,7 @@ int main(int argc, char** argv) {
                 if (g_new_dpi_scale > 0.0f) {
                     ui_scale = g_new_dpi_scale;
                     g_new_dpi_scale = 0.0f;
-                    apply_style(ui_scale);
+                    apply_theme(ui_scale);
                     app.set_ui_scale(ui_scale);
                 }
 
@@ -365,7 +355,8 @@ int main(int argc, char** argv) {
                 app.draw();
                 ImGui::Render();
 
-                const float clear[4] = {0.08f, 0.08f, 0.09f, 1.0f};
+                const ImVec4& background = palette().clear;
+                const float clear[4] = {background.x, background.y, background.z, background.w};
                 ID3D11RenderTargetView* target = graphics.target.Get();
                 graphics.context->OMSetRenderTargets(1, &target, nullptr);
                 graphics.context->ClearRenderTargetView(target, clear);
