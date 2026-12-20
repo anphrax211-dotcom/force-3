@@ -1,0 +1,8 @@
+[submodule "external/force"]
+	path = external/force
+	url = https://github.com/anphrax211-dotcom/force
+	branch = claude/inspiring-ptolemy-fml3hr
+[submodule "external/force-2"]
+	path = external/force-2
+	url = https://github.com/anphrax211-dotcom/force-2
+	branch = claude/model-swap-presets

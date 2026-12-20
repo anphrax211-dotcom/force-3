@@ -1,0 +1,9 @@
+{ "presets": [
+  { "name": "a-all", "model_id": "game_a" },
+  { "name": "a-squares", "model_id": "game_a", "target_classes": ["square"], "conf": 0.3,
+    "iou": 0.5, "max_distance": 150,
+    "region": { "top": 10, "left": 20, "width": 640, "height": 480 } },
+  { "name": "a-badid", "model_id": "game_a", "target_classes": [7] },
+  { "name": "b-green", "model_id": "game_b", "target_classes": ["green"] },
+  { "name": "b-purple", "model_id": "game_b", "target_classes": ["purple"] }
+] }

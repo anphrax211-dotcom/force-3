@@ -1,0 +1,6 @@
+{ "models": [
+  { "id": "game_a", "name": "Game A", "path": "model_a.onnx", "device": "cpu" },
+  { "id": "game_b", "name": "Game B", "path": "model_b.onnx",
+    "class_names_source": "b.names", "device": "cpu" },
+  { "id": "broken", "path": "model_bad.onnx", "device": "cpu" }
+] }

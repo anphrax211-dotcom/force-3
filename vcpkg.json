@@ -1,0 +1,16 @@
+{
+  "name": "force-app",
+  "version": "0.1.0",
+  "description": "Dear ImGui app joining force's screen capture to force-2's detector",
+  "dependencies": [
+    "opencv4",
+    "spdlog",
+    {
+      "name": "imgui",
+      "features": [
+        "win32-binding",
+        "dx11-binding"
+      ]
+    }
+  ]
+}
