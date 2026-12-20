@@ -436,11 +436,16 @@ Each step's result also appears as an annotation on the commit's check, and a
 failure adds the failing lines.
 
 The first run builds OpenCV and the other vcpkg packages from source, which
-takes an hour or more. Later runs are meant to reuse vcpkg's binary cache from
-the Actions cache, but the second run took as long as the first (about 95
-minutes), so the cache is not yet known to work. The repository is private, so
-runs use the account's GitHub Actions minutes, and Windows minutes count
-double: a 95-minute run uses about 190.
+takes an hour and a half or more. Later runs are meant to reuse vcpkg's binary
+cache from the Actions cache. Until this was fixed, none did: the very first
+run failed before configuring and still saved its empty cache, every later
+run found that cache under the same key, and a cache is never saved over an
+exact hit, so each one rebuilt OpenCV (about 95 minutes each). The cache now
+uses a new key and is saved only after a configure that finished. The first
+run with the fix will still build everything; that later runs are short has
+not been seen yet. The repository is private, so runs use the account's GitHub
+Actions minutes, and Windows minutes count double: a 95-minute run uses about
+190.
 
 To use the uploaded build on a Windows machine:
 

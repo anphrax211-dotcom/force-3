@@ -51,13 +51,15 @@ jobs:
           echo "path=$cache" >> "$GITHUB_OUTPUT"
           echo "commit=$(git -C "$VCPKG_INSTALLATION_ROOT" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+      # "packages-": the plain "vcpkg-" keys of the first runs hold an empty
+      # cache (see the save step).
       - name: Restore vcpkg packages
         id: restore
         uses: actions/cache/restore@v4
         with:
           path: ${{ steps.vcpkg.outputs.path }}
-          key: vcpkg-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json') }}
-          restore-keys: vcpkg-
+          key: vcpkg-packages-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-packages-
 
       # The CPU package. The CUDA 12 package (onnxruntime-win-x64-gpu_cuda12-*)
       # has the same API and the same onnxruntime.dll name; see the README.
@@ -73,6 +75,7 @@ jobs:
           echo "ONNXRUNTIME_ROOT=$root" >> "$GITHUB_ENV"
 
       - name: Configure
+        id: configure
         run: |
           trap 'echo "::error title=$GITHUB_JOB step::$BASH_COMMAND exited with $?"' ERR
           cmake -B build -S . \
@@ -80,12 +83,16 @@ jobs:
             -DONNXRUNTIME_ROOT="$ONNXRUNTIME_ROOT" 2>&1 | tee configure.log
           exit "${PIPESTATUS[0]}"
 
+      # Only after a configure that finished, so the cache holds every package.
+      # A cache is never saved over an exact hit: the first run failed before
+      # configuring and saved an empty one, and every run after it hit that
+      # and rebuilt OpenCV.
       - name: Save vcpkg packages
-        if: always() && steps.restore.outputs.cache-hit != 'true'
+        if: always() && steps.configure.outcome == 'success' && steps.restore.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ steps.vcpkg.outputs.path }}
-          key: vcpkg-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json') }}
+          key: vcpkg-packages-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json') }}
 
       - name: Build
         run: |
