@@ -443,8 +443,8 @@ run found that cache under the same key, and a cache is never saved over an
 exact hit, so each one rebuilt OpenCV (about 95 minutes each). The cache now
 uses a new key and is saved only after a configure that finished. The first
 run with the fix (`af7cb8e`) built everything again, in 38 minutes this time
-(runners vary), and saved the cache. Whether the next run restores it and
-skips the OpenCV build has not been seen yet. The repository is private, so runs use the account's GitHub
+(runners vary), and saved the cache. The next run (`1c5b10e`) restored it:
+configuring took 46 seconds and the whole run 2 minutes 12 seconds. The repository is private, so runs use the account's GitHub
 Actions minutes, and Windows minutes count double: a 95-minute run uses about
 190.
 
@@ -528,9 +528,11 @@ condensed panel, and the fixes above):
 
 - MSVC Release build of everything, linked against vcpkg's OpenCV, spdlog and
   imgui and ONNX Runtime 1.32.0 (CPU): exit 0, with one compiler warning line,
-  C4456 (`gap` in the preview's label drawing hid another `gap`; renamed
-  since, not yet built by MSVC). The run before the new look, `4d548f9`, had
-  none. The ONNX Runtime DLLs were copied next to the executable.
+  C4456 (`gap` in the preview's label drawing hid another `gap`). After the
+  rename, the run on `1c5b10e` built with **no compiler warning lines**, and
+  its tests, fonts and smoke run passed the same way (`468 loop iterations,
+  348 frames captured, 348 processed`). The ONNX Runtime DLLs were copied
+  next to the executable.
 - `app_core_test` passes under MSVC.
 - Smoke run, `force_app.exe --preset a-squares --capture --exit-after 8` with
   the test data: the app opened its window, created its Direct3D 11 device and
