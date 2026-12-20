@@ -1386,16 +1386,16 @@ void App::draw_preview() {
         const ImVec2 name_size = ImGui::CalcTextSize(name.c_str());
         const ImVec2 score_size = ImGui::CalcTextSize(score);
         const float pad = 6.0f * ui_scale_;
-        const float gap = 5.0f * ui_scale_;
+        const float label_gap = 5.0f * ui_scale_;
         const ImVec2 label_min(box_min.x, box_min.y - name_size.y - pad * 1.2f);
-        const ImVec2 label_max(label_min.x + name_size.x + gap + score_size.x + pad * 2.0f,
+        const ImVec2 label_max(label_min.x + name_size.x + label_gap + score_size.x + pad * 2.0f,
                                box_min.y - 3.0f * ui_scale_);
         const float label_rounding = (label_max.y - label_min.y) * 0.5f;
         draw->AddRectFilled(label_min, label_max, p.detection_label_bg, label_rounding);
         draw->AddRect(label_min, label_max, IM_COL32(255, 255, 255, 40), label_rounding);
         const float text_y = label_min.y + (label_max.y - label_min.y - name_size.y) * 0.5f;
         draw->AddText(ImVec2(label_min.x + pad, text_y), p.detection_label_text, name.c_str());
-        draw->AddText(ImVec2(label_min.x + pad + name_size.x + gap, text_y),
+        draw->AddText(ImVec2(label_min.x + pad + name_size.x + label_gap, text_y),
                       ImGui::GetColorU32(p.dim), score);
     }
     ImGui::PopFont();

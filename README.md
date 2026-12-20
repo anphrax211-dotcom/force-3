@@ -442,8 +442,9 @@ run failed before configuring and still saved its empty cache, every later
 run found that cache under the same key, and a cache is never saved over an
 exact hit, so each one rebuilt OpenCV (about 95 minutes each). The cache now
 uses a new key and is saved only after a configure that finished. The first
-run with the fix will still build everything; that later runs are short has
-not been seen yet. The repository is private, so runs use the account's GitHub
+run with the fix (`af7cb8e`) built everything again, in 38 minutes this time
+(runners vary), and saved the cache. Whether the next run restores it and
+skips the OpenCV build has not been seen yet. The repository is private, so runs use the account's GitHub
 Actions minutes, and Windows minutes count double: a 95-minute run uses about
 190.
 
@@ -494,7 +495,9 @@ Checked in a Linux environment (no Windows, no GPU, no display):
   the SDK's `rpcndr.h` defines `small` as `char`, MinGW's does not, and a
   `font_size::small` broke the MSVC build of `4f66523` although every check
   here passed. The sources are now also compiled with `-Dsmall=char`, which
-  rejects that code.
+  rejects that code. They are also compiled with `-Wshadow=local`, the
+  closest GCC check to MSVC's C4456 (a local hiding another), which MSVC
+  reported once in `af7cb8e`.
 - The window, rendered with `ui_shot` at scale 1 and 1.5 and looked at. That
   found layout bugs since fixed: the Active model table's value column shrank
   to one character, and three lines of text ran past the panel's edge.
@@ -514,27 +517,31 @@ Checked in a Linux environment (no Windows, no GPU, no display):
   through `ui_shot --drag x,y,0`), and with a stretched game.
 
 The Actions run for `4f66523` (the black-and-silver look) failed to compile
-`main.cpp` because of that `small` macro; the fix has not been through Actions
-yet. Its *Report failures* step also stopped at the first log without an error
-line (the shell runs with `pipefail`), so the error was not annotated; it now
-reports every log (tried here with the same shell flags).
+`main.cpp` because of that `small` macro. Its *Report failures* step also
+stopped at the first log without an error line (the shell runs with
+`pipefail`), so the error was not annotated; it now reports every log (tried
+here with the same shell flags).
 
 Checked on GitHub Actions (`windows-latest`, no GPU, no one watching the
-screen), on `4d548f9`, the last commit before the new look:
+screen), on `af7cb8e` (the new look, the FOV circle and resolutions, the
+condensed panel, and the fixes above):
 
 - MSVC Release build of everything, linked against vcpkg's OpenCV, spdlog and
-  imgui and ONNX Runtime 1.32.0 (CPU): exit 0, **no compiler warning lines**.
-  The ONNX Runtime DLLs were copied next to the executable.
+  imgui and ONNX Runtime 1.32.0 (CPU): exit 0, with one compiler warning line,
+  C4456 (`gap` in the preview's label drawing hid another `gap`; renamed
+  since, not yet built by MSVC). The run before the new look, `4d548f9`, had
+  none. The ONNX Runtime DLLs were copied next to the executable.
 - `app_core_test` passes under MSVC.
 - Smoke run, `force_app.exe --preset a-squares --capture --exit-after 8` with
   the test data: the app opened its window, created its Direct3D 11 device and
-  swap chain, captured through Desktop Duplication and ran the detector on
-  every captured frame, then exited with code 0. Its summary line:
-  `force-app ran 8.0 s: 471 loop iterations, 470 frames captured, 470
-  processed; model 'game_a'; preset a-squares; capture running`. The capture
-  region overlapped the app's own window, which redraws every frame; that is
-  probably why almost every `grab()` had a new frame. Nothing in this run says
-  how the app looks or behaves with input.
+  swap chain, loaded the bundled Inter, Inter SemiBold and Anton fonts from
+  its `fonts` folder, captured through Desktop Duplication and ran the
+  detector on every captured frame, then exited with code 0. Its summary line:
+  `force-app ran 8.0 s: 390 loop iterations, 315 frames captured, 315
+  processed; model 'game_a'; preset a-squares; FOV 150 px; capture running;
+  last result 2 detections, a target`. The preset's `max_distance` set the
+  FOV, and the capture followed it. Nothing in this run says how the app
+  looks or behaves with input.
 
 Not run anywhere yet; these need a Windows PC, ideally with an NVIDIA GPU:
 
