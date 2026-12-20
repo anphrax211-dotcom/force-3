@@ -306,10 +306,10 @@ and on demand, on a GitHub-hosted `windows-latest` runner:
 2. Runs `app_core_test`.
 3. Smoke run: `force_app.exe --preset a-squares --capture --exit-after 8` with
    the test models. That opens the window, creates the Direct3D 11 device
-   (WARP: runners have no GPU), runs a model build on the worker thread and the
-   capture → detect → draw loop, and exits. If Desktop Duplication does not work
-   on the runner's display, the summary line says so and the step still
-   passes; a crash or a hang fails it.
+   (runners have no GPU, so it renders in software), runs a model build on the
+   worker thread and the capture → detect → draw loop, and exits. If Desktop
+   Duplication does not work on the runner's display, the summary line says so
+   and the step still passes; a crash or a hang fails it.
 4. Uploads `force-app-windows-x64` (kept 7 days): `force_app.exe`, the DLLs it
    needs, and the test models.
 
@@ -317,9 +317,11 @@ Each step's result also appears as an annotation on the commit's check, and a
 failure adds the failing lines.
 
 The first run builds OpenCV and the other vcpkg packages from source, which
-takes an hour or more; later runs reuse vcpkg's binary cache from the Actions
-cache. The repository is private, so runs use the account's GitHub Actions
-minutes, and Windows minutes count double.
+takes an hour or more. Later runs are meant to reuse vcpkg's binary cache from
+the Actions cache, but the second run took as long as the first (about 95
+minutes), so the cache is not yet known to work. The repository is private, so
+runs use the account's GitHub Actions minutes, and Windows minutes count
+double: a 95-minute run uses about 190.
 
 To use the uploaded build on a Windows machine:
 
@@ -363,18 +365,34 @@ Checked in a Linux environment (no Windows, no GPU, no display):
   OpenCV's and ONNX Runtime's. All Direct3D 11, DXGI, DWM and Win32 symbols
   resolved.
 
-Not run here; these need Windows:
+Checked on GitHub Actions (`windows-latest`, no GPU, no one watching the
+screen), on the commit that added the features above:
 
-- The window, the UI, DPI scaling, and input.
-- The Direct3D 11 device, the swap chain, the preview texture upload, and resize.
-- Real capture: Desktop Duplication, `set_region()` while capturing, the
-  static-screen path, and the pacing (8 ms `grab()` wait + vsync).
+- MSVC Release build of everything, linked against vcpkg's OpenCV, spdlog and
+  imgui and ONNX Runtime 1.32.0 (CPU): exit 0, **no compiler warning lines**.
+  The ONNX Runtime DLLs were copied next to the executable.
+- `app_core_test` passes under MSVC.
+- Smoke run, `force_app.exe --preset a-squares --capture --exit-after 8` with
+  the test data: the app opened its window, created its Direct3D 11 device and
+  swap chain, captured through Desktop Duplication and ran the detector on
+  every captured frame, then exited with code 0. Its summary line:
+  `force-app ran 8.0 s: 471 loop iterations, 470 frames captured, 470
+  processed; model 'game_a'; preset a-squares; capture running`. The capture
+  region overlapped the app's own window, which redraws every frame; that is
+  probably why almost every `grab()` had a new frame. Nothing in this run says
+  how the app looks or behaves with input.
+
+Not run anywhere yet; these need a Windows PC, ideally with an NVIDIA GPU:
+
+- The UI as a person sees and uses it: layout, the controls, DPI scaling and
+  moving between monitors, dragging the window.
+- Resizing, the preview with a real game, the overlap warning on screen.
+- `set_region()` while capturing, the static-screen path, and the pacing on a
+  real display (8 ms `grab()` wait + vsync).
 - Capture access loss and recovery (resolution change, UAC, full-screen apps)
   and how the status line shows it.
 - A real YOLO model, the CUDA execution provider, and build and inference
   times on a GPU.
-- MSVC compilation, the real link against vcpkg's OpenCV, spdlog and imgui,
-  and the ONNX Runtime DLL copy.
 
 ## Notes
 
