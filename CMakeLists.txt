@@ -108,6 +108,9 @@ if(WIN32)
         dxgi
         dwmapi
     )
+    # Also set by force's and force-2's option targets; stated here so the
+    # app does not depend on that.
+    target_compile_definitions(force_app PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
     copy_onnxruntime_dlls(force_app)
 endif()
 

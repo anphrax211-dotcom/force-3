@@ -35,6 +35,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <memory>
@@ -81,7 +82,11 @@ struct Options {
     bool presets_given = false;  // the default file may be absent
     std::string model_id;     // selected at startup
     std::string preset_name;  // selected at startup
+    bool start_capture = false;  // start capturing at startup
+    double exit_after_s = 0.0;   // > 0: exit after this long (smoke tests)
 };
+
+enum class ParseResult { run, help, error };
 
 void print_usage(const char* program) {
     std::printf(
@@ -90,18 +95,30 @@ void print_usage(const char* program) {
         "  --models <file>    model registry (default models.json)\n"
         "  --presets <file>   presets (default presets.json, if it exists)\n"
         "  --model <id>       load this model at startup\n"
-        "  --preset <name>    apply this preset (and load its model) at startup\n",
+        "  --preset <name>    apply this preset (and load its model) at startup\n"
+        "  --capture          start capturing at startup\n"
+        "  --exit-after <s>   exit after this many seconds, printing a summary line\n",
         program);
 }
 
-bool parse_args(int argc, char** argv, Options& options) {
+ParseResult parse_args(int argc, char** argv, Options& options) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "-h" || arg == "--help" || i + 1 >= argc) {
-            if (arg != "-h" && arg != "--help") {
-                std::fprintf(stderr, "error: %s needs a value\n", arg.c_str());
-            }
-            return false;
+        if (arg == "-h" || arg == "--help") {
+            return ParseResult::help;
+        }
+        if (arg == "--capture") {
+            options.start_capture = true;
+            continue;
+        }
+        if (arg != "--models" && arg != "--presets" && arg != "--model" && arg != "--preset" &&
+            arg != "--exit-after") {
+            std::fprintf(stderr, "error: unknown option %s\n", arg.c_str());
+            return ParseResult::error;
+        }
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "error: %s needs a value\n", arg.c_str());
+            return ParseResult::error;
         }
         const std::string value = argv[++i];
         if (arg == "--models") {
@@ -113,16 +130,21 @@ bool parse_args(int argc, char** argv, Options& options) {
             options.model_id = value;
         } else if (arg == "--preset") {
             options.preset_name = value;
-        } else {
-            std::fprintf(stderr, "error: unknown option %s\n", arg.c_str());
-            return false;
+        } else {  // --exit-after
+            char* end = nullptr;
+            const double seconds = std::strtod(value.c_str(), &end);
+            if (end == value.c_str() || *end != '\0' || !(seconds > 0.0)) {
+                std::fprintf(stderr, "error: --exit-after needs a number of seconds above 0\n");
+                return ParseResult::error;
+            }
+            options.exit_after_s = seconds;
         }
     }
     if (!options.model_id.empty() && !options.preset_name.empty()) {
         std::fprintf(stderr, "error: give --model or --preset, not both\n");
-        return false;
+        return ParseResult::error;
     }
-    return true;
+    return ParseResult::run;
 }
 
 // ---- Direct3D 11 -----------------------------------------------------------
@@ -277,6 +299,7 @@ public:
         bool new_frame = false;
         if (capture_ && capture_->grab(grabbed_)) {
             std::swap(frame_, grabbed_);
+            ++frames_captured_;
             frame_region_ = from_capture(capture_->get_region());
             last_frame_time_ = Clock::now();
             count_frame();
@@ -295,6 +318,7 @@ public:
         // a model swap, a preset or a slider: run the held frame again then.
         if (new_frame || !session_.is_current(result_) || reference != result_.reference) {
             result_ = session_.process(frame_, reference);
+            ++frames_processed_;
         }
     }
 
@@ -328,6 +352,30 @@ public:
     }
 
     bool capturing() const { return capture_ != nullptr; }
+    void start() { start_capture(); }
+
+    // One line for --exit-after: what ran, for a smoke test's log.
+    std::string summary(double seconds, std::uint64_t iterations) const {
+        const ActiveModel* active = session_.active();
+        char text[256];
+        std::snprintf(text, sizeof(text),
+                      "force-app ran %.1f s: %llu loop iterations, %llu frames captured, %llu "
+                      "processed; model %s; preset %s; capture %s",
+                      seconds, static_cast<unsigned long long>(iterations),
+                      static_cast<unsigned long long>(frames_captured_),
+                      static_cast<unsigned long long>(frames_processed_),
+                      active ? ("'" + active->entry.id + "'").c_str() : "none",
+                      session_.preset() ? session_.preset()->name.c_str() : "none",
+                      capture_ ? (last_frame_time_ ? "delivered frames" : "running, no frame")
+                               : "stopped");
+        std::string line = text;
+        for (const std::string* error : {&registry_error_, &app_error_, &session_.last_error()}) {
+            if (!error->empty()) {
+                line += "; error: " + *error;
+            }
+        }
+        return line;
+    }
 
 private:
     cv::Size desktop_size() const {
@@ -753,15 +801,18 @@ private:
     Clock::time_point fps_window_start_ = Clock::now();
     double delivered_fps_ = 0.0;
     std::uint64_t log_seen_ = 0;
+    std::uint64_t frames_captured_ = 0;
+    std::uint64_t frames_processed_ = 0;
 };
 
 }  // namespace
 
 int main(int argc, char** argv) {
     Options options;
-    if (!parse_args(argc, argv, options)) {
+    const ParseResult parsed = parse_args(argc, argv, options);
+    if (parsed != ParseResult::run) {
         print_usage(argv[0]);
-        return 2;
+        return parsed == ParseResult::help ? 0 : 2;
     }
 
     // Before any thread starts: ModelSwitcher's worker logs too.
@@ -839,9 +890,19 @@ int main(int argc, char** argv) {
                 session.select_model(options.model_id);
             }
             App app(session, *log, graphics, ui_scale, registry_error);
+            if (options.start_capture) {
+                app.start();
+            }
 
+            const Clock::time_point started = Clock::now();
+            std::uint64_t iterations = 0;
             bool done = false;
             while (!done) {
+                ++iterations;
+                if (options.exit_after_s > 0.0 && seconds_since(started) >= options.exit_after_s) {
+                    spdlog::info("{}", app.summary(seconds_since(started), iterations));
+                    break;
+                }
                 // 1. UI input.
                 MSG msg;
                 while (::PeekMessageW(&msg, nullptr, 0U, 0U, PM_REMOVE)) {

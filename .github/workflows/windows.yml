@@ -1,0 +1,143 @@
+# Builds force-app with MSVC and vcpkg on Windows, runs app_core_test, and
+# uploads force_app.exe with its DLLs.
+#
+# GitHub-hosted runners have no GPU and no physical display, so this checks
+# the MSVC build, the link, the DLL deployment and the portable tests on
+# Windows; not CUDA, real capture or the UI.
+#
+# Results are also reported as annotations (notices, and errors with the
+# failing lines), readable on the commit's checks without opening the logs.
+name: windows
+
+on:
+  push:
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  # Let a running build finish: the first one fills the vcpkg cache.
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    env:
+      ORT_VERSION: 1.32.0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # OpenCV takes most of an hour to build from source; vcpkg's binary
+      # cache keeps the built packages between runs.
+      - name: Set up the vcpkg binary cache
+        id: vcpkg
+        run: |
+          root=$(cygpath -m "$VCPKG_INSTALLATION_ROOT")
+          cache=$(cygpath -m "$RUNNER_TEMP")/vcpkg-cache
+          mkdir -p "$cache"
+          echo "VCPKG_ROOT_CMAKE=$root" >> "$GITHUB_ENV"
+          echo "VCPKG_BINARY_SOURCES=clear;files,$cache,readwrite" >> "$GITHUB_ENV"
+          echo "path=$cache" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git -C "$VCPKG_INSTALLATION_ROOT" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore vcpkg packages
+        id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.vcpkg.outputs.path }}
+          key: vcpkg-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-
+
+      # The CPU package. The CUDA 12 package (onnxruntime-win-x64-gpu_cuda12-*)
+      # has the same API and the same onnxruntime.dll name; see the README.
+      - name: Download ONNX Runtime
+        run: |
+          name="onnxruntime-win-x64-$ORT_VERSION"
+          curl -sSfL -o "$RUNNER_TEMP/$name.zip" \
+            "https://github.com/microsoft/onnxruntime/releases/download/v$ORT_VERSION/$name.zip"
+          unzip -q "$RUNNER_TEMP/$name.zip" -d "$RUNNER_TEMP"
+          root=$(cygpath -m "$RUNNER_TEMP/$name")
+          test -f "$root/lib/onnxruntime.lib"
+          echo "ONNXRUNTIME_ROOT=$root" >> "$GITHUB_ENV"
+
+      - name: Configure
+        run: |
+          cmake -B build -S . \
+            -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT_CMAKE/scripts/buildsystems/vcpkg.cmake" \
+            -DONNXRUNTIME_ROOT="$ONNXRUNTIME_ROOT" 2>&1 | tee configure.log
+          exit "${PIPESTATUS[0]}"
+
+      - name: Save vcpkg packages
+        if: always() && steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.vcpkg.outputs.path }}
+          key: vcpkg-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json') }}
+
+      - name: Build
+        run: |
+          cmake --build build --config Release --parallel 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          warnings=$(grep -cE ': warning [A-Z]+[0-9]+' build.log || true)
+          echo "::notice title=build::exit $status, $warnings compiler warning lines"
+          exit "$status"
+
+      - name: Test
+        run: |
+          ctest --test-dir build -C Release --output-on-failure 2>&1 | tee test.log
+          status=${PIPESTATUS[0]}
+          summary=$(grep -E 'checks, [0-9]+ failed|tests passed|tests failed' test.log | tr '\n' ' ')
+          echo "::notice title=app_core_test::exit $status: $summary"
+          exit "$status"
+
+      - name: Smoke run
+        run: |
+          # Starts the window, Direct3D 11, ImGui, the model switcher and the
+          # capture, runs the loop for a few seconds and exits. The runner's
+          # display may not support Desktop Duplication: that is reported,
+          # not failed. A crash or a hang fails the step.
+          cd build/Release
+          timeout 120 ./force_app.exe --models ../../tests/data/models.json \
+            --presets ../../tests/data/presets.json --preset a-squares \
+            --capture --exit-after 8 2>&1 | tee ../../smoke.log
+          status=${PIPESTATUS[0]}
+          summary=$(grep -E 'force-app ran' ../../smoke.log | tail -n 1)
+          echo "::notice title=smoke run::exit $status: ${summary:-no summary line}"
+          exit "$status"
+
+      - name: Report failures
+        if: failure()
+        run: |
+          # Workflow commands need %, CR and LF escaped.
+          escape() { sed -e 's/%/%25/g' -e 's/\r//g' | awk '{printf "%s%%0A", $0}'; }
+          for log in configure.log build.log test.log smoke.log; do
+            [ -f "$log" ] || continue
+            grep -E ': (fatal )?error |error MSB|CMake Error|failed|FAILED|Assertion' "$log" |
+              sort -u | head -n 8 | while IFS= read -r line; do
+                echo "::error title=$log::$(printf '%s' "${line:0:1500}" | escape)"
+              done
+            echo "::error title=$log (last 40 lines)::$(tail -n 40 "$log" | cut -c1-400 | escape)"
+          done
+
+      - name: Package
+        run: |
+          mkdir -p package/force-app
+          cp build/Release/force_app.exe build/Release/*.dll package/force-app/
+          cp -r tests/data package/force-app/test-data
+          ls package/force-app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: force-app-windows-x64
+          path: package
+          retention-days: 7
