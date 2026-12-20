@@ -2,6 +2,7 @@
 
 #include "json_export.hpp"
 #include "theme.hpp"
+#include "widgets.hpp"
 
 #include "model_registry.hpp"
 
@@ -53,7 +54,9 @@ void table_row(const char* label, const std::string& value) {
     ImGui::TableNextColumn();
     ImGui::TextColored(palette().dim, "%s", label);
     ImGui::TableNextColumn();
+    ImGui::PushStyleColor(ImGuiCol_Text, palette().soft);
     ImGui::TextWrapped("%s", value.c_str());
+    ImGui::PopStyleColor();
 }
 
 // Wrapped colored text.
@@ -127,6 +130,7 @@ void App::update() {
 }
 
 void App::draw() {
+    const Palette& p = palette();
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(viewport->WorkPos);
     ImGui::SetNextWindowSize(viewport->WorkSize);
@@ -134,19 +138,29 @@ void App::draw() {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
 
-    ImGui::BeginChild("controls", ImVec2(430.0f * ui_scale_, 0.0f),
-                      ImGuiChildFlags_Borders | ImGuiChildFlags_ResizeX);
+    draw_header();
+
+    // Two cards, as the site's: the controls, and the preview.
+    const auto begin_card = [&](const char* id, ImVec2 size, ImGuiChildFlags flags) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, p.surface);
+        ImGui::PushStyleColor(ImGuiCol_Border, p.border);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f * ui_scale_, 16.0f * ui_scale_));
+        ImGui::BeginChild(id, size, ImGuiChildFlags_Borders | flags);
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor(2);
+    };
+    begin_card("controls", ImVec2(440.0f * ui_scale_, 0.0f), ImGuiChildFlags_ResizeX);
     draw_capture_controls();
-    draw_model_controls();
     draw_errors();
+    draw_model_controls();
     draw_tuning();
     draw_region_controls();
     draw_status();
     draw_log();
     ImGui::EndChild();
 
-    ImGui::SameLine();
-    ImGui::BeginChild("preview", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders);
+    ImGui::SameLine(0.0f, 14.0f * ui_scale_);
+    begin_card("preview", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
     draw_preview();
     ImGui::EndChild();
 
@@ -357,62 +371,130 @@ void App::count_frame() {
 
 // ---- UI sections ---------------------------------------------------------
 
+// The wordmark, then on the right the active model and the capture's state,
+// as the site's live counter: a tag, then the numbers.
+void App::draw_header() {
+    const Palette& p = palette();
+    const float top = ImGui::GetCursorPosY();
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 2.0f * ui_scale_);
+    ui::wordmark("FORCE-", "APP");
+    const float bottom = ImGui::GetCursorPosY();
+    const float row_height = bottom - top - ImGui::GetStyle().ItemSpacing.y;
+
+    std::string model;
+    if (const ActiveModel* active = session_.active()) {
+        std::string provider = active->detector->provider();
+        const std::size_t suffix = provider.find("ExecutionProvider");
+        if (suffix != std::string::npos) {
+            provider.erase(suffix);
+        }
+        model = active->entry.id + " \xC2\xB7 " + provider;
+    }
+
+    const CaptureStatus state = status();
+    const char* tag = "STOPPED";
+    ui::Pill tag_kind = ui::Pill::neutral;
+    ImU32 dot = IM_COL32(68, 68, 68, 255);
+    char numbers[96] = "";
+    switch (state.state) {
+        case CaptureStatus::State::stopped:
+            break;
+        case CaptureStatus::State::starting:
+            tag = "STARTING";
+            dot = IM_COL32(197, 197, 197, 255);
+            break;
+        case CaptureStatus::State::interrupted:
+            tag = "INTERRUPTED";
+            tag_kind = ui::Pill::warning;
+            dot = ImGui::GetColorU32(p.warning);
+            std::snprintf(numbers, sizeof(numbers), "%.0f s ago", state.seconds);
+            break;
+        case CaptureStatus::State::idle:
+            tag = "IDLE";
+            dot = IM_COL32(197, 197, 197, 255);
+            std::snprintf(numbers, sizeof(numbers), "no change for %.0f s", state.seconds);
+            break;
+        case CaptureStatus::State::running:
+            tag = "LIVE";
+            tag_kind = ui::Pill::light;
+            dot = p.live;
+            std::snprintf(numbers, sizeof(numbers),
+                          "%.0f fps \xC2\xB7 wait %.1f ms \xC2\xB7 copy %.1f ms", delivered_fps_,
+                          capture_->avg_wait_ms(), capture_->avg_copy_ms());
+            break;
+    }
+
+    // Right-aligned: measure, then place.
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    float width = ui::pill_width(tag, true);
+    if (numbers[0] != '\0') {
+        width += spacing + ImGui::CalcTextSize(numbers).x;
+    }
+    if (!model.empty()) {
+        width += spacing + ui::pill_width(model.c_str(), false) + spacing;
+    }
+    const float right = ImGui::GetWindowContentRegionMax().x;
+    const float pill_height = ui::pill_height();
+    ImGui::SetCursorPos(ImVec2(right - width, top + (row_height - pill_height) * 0.5f));
+    if (!model.empty()) {
+        ui::pill(model.c_str(), ui::Pill::on);
+        ImGui::SameLine(0.0f, spacing * 2.0f);
+    }
+    if (numbers[0] != '\0') {
+        ImGui::SetCursorPosY(top + (row_height - ImGui::GetTextLineHeight()) * 0.5f);
+        ImGui::TextColored(p.dim, "%s", numbers);
+        ImGui::SameLine(0.0f, spacing);
+        ImGui::SetCursorPosY(top + (row_height - pill_height) * 0.5f);
+    }
+    ui::pill(tag, tag_kind, dot);
+    ImGui::SetCursorPosY(bottom + 4.0f * ui_scale_);
+}
+
 void App::draw_capture_controls() {
+    const ImVec2 size(-FLT_MIN, ImGui::GetFrameHeight() + 10.0f * ui_scale_);
     if (!capture_) {
-        if (ImGui::Button("Start capture", ImVec2(-FLT_MIN, 0.0f))) {
+        if (ui::primary_button("Start capture", size)) {
             start_capture();
         }
-    } else if (ImGui::Button("Stop capture", ImVec2(-FLT_MIN, 0.0f))) {
+    } else if (ui::danger_button("Stop capture", size)) {
         stop_capture();
     }
 
     const CaptureStatus state = status();
-    switch (state.state) {
-        case CaptureStatus::State::stopped:
-            ImGui::TextColored(palette().dim, "Capture stopped");
-            break;
-        case CaptureStatus::State::starting:
-            ImGui::Text("Capture starting...");
-            break;
-        case CaptureStatus::State::interrupted:
-            ImGui::TextColored(palette().warning,
-                               "Capture interrupted %.0f s ago; force is retrying:", state.seconds);
-            colored_text(palette().warning, state.issue);
-            break;
-        case CaptureStatus::State::idle:
-            ImGui::TextColored(palette().good,
-                               "Capturing; nothing changed in the region for %.0f s",
-                               state.seconds);
-            break;
-        case CaptureStatus::State::running:
-            ImGui::TextColored(palette().good,
-                               "Capturing: %.0f frames/s, wait %.1f ms, copy %.1f ms",
-                               delivered_fps_, capture_->avg_wait_ms(), capture_->avg_copy_ms());
-            break;
+    if (state.state == CaptureStatus::State::interrupted) {
+        char text[512];
+        std::snprintf(text, sizeof(text), "Capture interrupted %.0f s ago; force is retrying: %s",
+                      state.seconds, state.issue.c_str());
+        ui::callout("interrupted", ui::Callout::warning, text);
+    } else if (state.state == CaptureStatus::State::starting) {
+        ImGui::TextColored(palette().dim, "Capture starting...");
     }
 
     // The preview inside the captured region captures itself: every frame
     // differs, and the detector sees its own overlay.
     const std::optional<ScreenRegion> window = platform_.window_rect();
     if (window && overlaps(*window, region_in_use())) {
-        colored_text(palette().warning,
-                     capture_ ? "This window overlaps the capture region, so the preview "
-                                "captures itself. Move the window off the region (or to another "
-                                "monitor), or move the region."
-                              : "This window overlaps the capture region: once started, the "
-                                "preview would capture itself. Move the window or the region.");
+        ui::callout("overlap", ui::Callout::warning,
+                    capture_ ? "This window overlaps the capture region, so the preview "
+                               "captures itself. Move the window off the region (or to another "
+                               "monitor), or move the region."
+                             : "This window overlaps the capture region: once started, the "
+                               "preview would capture itself. Move the window or the region.");
     }
-    ImGui::Separator();
 }
 
 void App::draw_model_controls() {
+    if (!ui::section("Model")) {
+        return;
+    }
     const ActiveModel* active = session_.active();
     const std::string model_preview =
         active ? (active->entry.name == active->entry.id
                       ? active->entry.id
                       : active->entry.name + " (" + active->entry.id + ")")
                : std::string("(none)");
-    if (ImGui::BeginCombo("Model", model_preview.c_str())) {
+    ui::field("Model");
+    if (ImGui::BeginCombo("##model", model_preview.c_str())) {
         for (const ModelEntry& model : session_.models()) {
             const bool selected = active && active->entry.id == model.id;
             const std::string label =
@@ -432,7 +514,8 @@ void App::draw_model_controls() {
     const std::string preset_preview =
         current ? current->name + (session_.preset_modified() ? " (edited)" : "")
                 : std::string("(none)");
-    if (ImGui::BeginCombo("Preset", preset_preview.c_str())) {
+    ui::field("Preset");
+    if (ImGui::BeginCombo("##preset", preset_preview.c_str())) {
         for (const Preset& preset : session_.presets()) {
             const bool selected = current && current->name == preset.name;
             const std::string label =
@@ -446,76 +529,79 @@ void App::draw_model_controls() {
         }
         ImGui::EndCombo();
     }
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
     if (ImGui::Button("Reload")) {
         reload_registry();
     }
     ImGui::SetItemTooltip("Read %s and %s again", files_.models.c_str(),
                           files_.presets.c_str());
     ImGui::SameLine();
-    ImGui::TextColored(palette().dim, "%s, %s",
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(palette().faint, "%s, %s",
                        std::filesystem::path(files_.models).filename().string().c_str(),
                        std::filesystem::path(files_.presets).filename().string().c_str());
 
     if (const std::optional<DetectionSession::Pending>& pending = session_.pending()) {
-        ImGui::TextColored(palette().warning, "Building %s (%.1f s); %s keeps running",
-                           pending->what.c_str(), seconds_since(pending->since),
-                           active ? quoted(active->entry.id).c_str() : "nothing");
+        char text[256];
+        std::snprintf(text, sizeof(text), "Building %s (%.1f s); %s keeps running",
+                      pending->what.c_str(), seconds_since(pending->since),
+                      active ? quoted(active->entry.id).c_str() : "nothing");
+        ui::callout("pending", ui::Callout::info, text);
     }
-    ImGui::Separator();
 }
 
 void App::draw_errors() {
-    const auto line_with_dismiss = [](const char* id, const ImVec4& color,
-                                      const std::string& text) {
-        ImGui::PushID(id);
-        colored_text(color, text);
-        const bool dismiss = ImGui::SmallButton("Dismiss");
-        ImGui::PopID();
-        return dismiss;
-    };
     if (!registry_error_.empty()) {
-        colored_text(palette().error, registry_error_);
+        ui::callout("registry", ui::Callout::error, registry_error_.c_str());
     }
     // A failed build: the current model keeps running.
     if (!session_.last_error().empty() &&
-        line_with_dismiss("session", palette().error, session_.last_error())) {
+        ui::callout("session", ui::Callout::error, session_.last_error().c_str(), "Dismiss")) {
         session_.clear_error();
     }
-    if (!app_error_.empty() && line_with_dismiss("app", palette().error, app_error_)) {
+    if (!app_error_.empty() &&
+        ui::callout("app", ui::Callout::error, app_error_.c_str(), "Dismiss")) {
         app_error_.clear();
     }
-    if (!notice_.empty() && line_with_dismiss("notice", palette().good, notice_)) {
+    if (!notice_.empty() &&
+        ui::callout("notice", ui::Callout::good, notice_.c_str(), "Dismiss")) {
         notice_.clear();
     }
 }
 
 void App::draw_tuning() {
-    if (!ImGui::CollapsingHeader("Detection", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (!ui::section("Detection")) {
         return;
     }
     Tuning& tuning = session_.tuning();
-    ImGui::SliderFloat("conf", &tuning.conf, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-    ImGui::SliderFloat("iou", &tuning.iou, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+    ui::field("conf");
+    ui::slider_float("##conf", &tuning.conf, 0.0f, 1.0f, "%.2f");
+    ui::field("iou");
+    ui::slider_float("##iou", &tuning.iou, 0.0f, 1.0f, "%.2f");
     const cv::Size desktop = desktop_size();
-    ImGui::SliderInt("max distance", &tuning.max_distance, -1,
-                     std::max(desktop.width, desktop.height),
-                     tuning.max_distance < 0 ? "auto" : "%d px", ImGuiSliderFlags_AlwaysClamp);
-    colored_text(palette().dim, "max distance -1 (auto): half the shorter side of the frame");
+    ui::field("max distance");
+    ui::slider_int("##max_distance", &tuning.max_distance, -1,
+                   std::max(desktop.width, desktop.height),
+                   tuning.max_distance < 0 ? "auto" : "%d px");
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
+    ImGui::PushFont(nullptr, font_size::small);
+    colored_text(palette().faint, "-1 (auto): half the shorter side of the frame");
+    ImGui::PopFont();
     draw_classes();
 
     const ActiveModel* active = session_.active();
     if (active) {
         ImGui::Spacing();
         const std::string hint = active->entry.id + "-custom";
-        ImGui::SetNextItemWidth(160.0f * ui_scale_);
+        ui::field("save as");
         ImGui::InputTextWithHint("##preset_name", hint.c_str(), preset_name_,
                                  sizeof(preset_name_));
-        ImGui::SameLine();
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
         if (ImGui::Button("Copy as preset")) {
             copy_preset();
         }
-        ImGui::SameLine();
-        ImGui::Checkbox("with region", &preset_with_region_);
+        ImGui::SameLine(0.0f, 14.0f * ui_scale_);
+        ui::checkbox("with region", &preset_with_region_);
     }
 }
 
@@ -531,8 +617,9 @@ void App::draw_classes() {
     if (count == 0) {
         return;
     }
+    ui::field("classes");
     bool all = session_.classes().all();
-    if (ImGui::Checkbox("All classes", &all)) {
+    if (ui::checkbox("All", &all)) {
         if (all) {
             session_.set_target_classes(ClassFilter());
         } else {
@@ -548,10 +635,17 @@ void App::draw_classes() {
         return;
     }
     const float rows = static_cast<float>(std::min(count, 8));
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
+    const ImVec2 padding(10.0f * ui_scale_, 6.0f * ui_scale_);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, palette().raised);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, ImGui::GetStyle().FrameRounding);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, padding);
     ImGui::BeginChild("classes",
-                      ImVec2(0.0f, rows * ImGui::GetFrameHeightWithSpacing() +
-                                       ImGui::GetStyle().WindowPadding.y * 2.0f),
+                      ImVec2(0.0f, rows * ImGui::GetFrameHeightWithSpacing() -
+                                       ImGui::GetStyle().ItemSpacing.y + padding.y * 2.0f),
                       ImGuiChildFlags_Borders);
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor();
     for (int id = 0; id < count; ++id) {
         const std::vector<int>& ids = session_.classes().ids();
         bool checked = std::binary_search(ids.begin(), ids.end(), id);
@@ -560,7 +654,7 @@ void App::draw_classes() {
             names[static_cast<std::size_t>(id)] + " (" + std::to_string(id) + ")##class";
         ImGui::PushID(id);
         ImGui::BeginDisabled(last);
-        if (ImGui::Checkbox(label.c_str(), &checked)) {
+        if (ui::checkbox(label.c_str(), &checked)) {
             std::vector<int> next = ids;
             if (checked) {
                 next.push_back(id);
@@ -570,63 +664,94 @@ void App::draw_classes() {
             session_.set_target_classes(ClassFilter(std::move(next)));
         }
         ImGui::EndDisabled();
+        if (last) {
+            ImGui::SetItemTooltip("One class has to stay on. Check All to target every class.");
+        }
         ImGui::PopID();
     }
     ImGui::EndChild();
 }
 
 void App::draw_region_controls() {
-    if (!ImGui::CollapsingHeader("Capture region", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (!ui::section("Capture region")) {
         return;
     }
+    const Palette& p = palette();
     const cv::Size desktop = desktop_size();
-    ImGui::TextColored(palette().dim, "Primary monitor: %dx%d", desktop.width, desktop.height);
-    ImGui::InputInt("left", &region_edit_.left);
-    ImGui::InputInt("top", &region_edit_.top);
-    ImGui::InputInt("width", &region_edit_.width);
-    ImGui::InputInt("height", &region_edit_.height);
+    ui::field("monitor");
+    ImGui::TextColored(p.soft, "%d x %d, primary", desktop.width, desktop.height);
+
+    // Two per row: left and top, width and height.
+    if (ImGui::BeginTable("region", 4, ImGuiTableFlags_SizingFixedFit)) {
+        ImGui::TableSetupColumn("label", ImGuiTableColumnFlags_WidthFixed,
+                                ui::field_label_width() - ImGui::GetStyle().CellPadding.x * 2.0f);
+        ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("label2", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("value2", ImGuiTableColumnFlags_WidthStretch);
+        const auto cell = [&](const char* label, const char* id, int* value) {
+            ImGui::TableNextColumn();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(p.dim, "%s", label);
+            ImGui::TableNextColumn();
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            ImGui::InputInt(id, value, 0, 0);
+        };
+        ImGui::TableNextRow();
+        cell("left", "##left", &region_edit_.left);
+        cell("top", "##top", &region_edit_.top);
+        ImGui::TableNextRow();
+        cell("width", "##width", &region_edit_.width);
+        cell("height", "##height", &region_edit_.height);
+        ImGui::EndTable();
+    }
     region_edit_.left = std::max(0, region_edit_.left);
     region_edit_.top = std::max(0, region_edit_.top);
     region_edit_.width = std::max(1, region_edit_.width);
     region_edit_.height = std::max(1, region_edit_.height);
 
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
     if (ImGui::Button(capture_ ? "Apply region" : "Set region")) {
         apply_region(region_edit_);
     }
     ImGui::SameLine();
-    if (ImGui::Button("Center on reference point")) {
+    if (ImGui::Button("Center on reference")) {
         apply_region(centered_region(reference_screen(),
                                      cv::Size(region_edit_.width, region_edit_.height), desktop));
     }
     if (capture_) {
         const ScreenRegion active = capture_->region();
-        ImGui::TextColored(active == region_edit_ ? palette().dim : palette().warning,
-                           "Capturing %s%s", region_text(active).c_str(),
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
+        ImGui::TextColored(active == region_edit_ ? p.faint : p.warning, "Capturing %s%s",
+                           region_text(active).c_str(),
                            active == region_edit_ ? "" : " (edits not applied)");
     }
 
     ImGui::Spacing();
-    ImGui::Checkbox("Custom reference point", &custom_reference_);
+    ui::field("reference");
+    ui::checkbox("Custom point", &custom_reference_);
     if (custom_reference_) {
-        ImGui::InputInt2("x, y (screen px)", reference_xy_);
+        ui::field("x, y (px)");
+        ImGui::InputInt2("##reference", reference_xy_);
     }
     const cv::Point reference = reference_screen();
-    colored_text(palette().dim, "Targets are measured from screen (" +
-                                    std::to_string(reference.x) + ", " +
-                                    std::to_string(reference.y) + ")" +
-                                    (custom_reference_ ? "" : ", the monitor's center"));
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
+    ImGui::PushFont(nullptr, font_size::small);
+    colored_text(p.faint, "Targets are measured from screen (" + std::to_string(reference.x) +
+                              ", " + std::to_string(reference.y) + ")" +
+                              (custom_reference_ ? "" : ", the monitor's center"));
+    ImGui::PopFont();
     if (!frame_.empty()) {
         const cv::Point in_frame = screen_to_frame(reference, frame_region_);
         if (!cv::Rect(0, 0, frame_.cols, frame_.rows).contains(in_frame)) {
-            ImGui::TextColored(palette().warning,
-                               "The reference point is outside the captured region");
+            ui::callout("reference", ui::Callout::warning,
+                        "The reference point is outside the captured region.");
         }
     }
 }
 
 // The active-model fields of the agreed log line.
 void App::draw_status() {
-    if (!ImGui::CollapsingHeader("Active model", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (!ui::section("Active model")) {
         return;
     }
     const std::optional<ActiveFields> fields = session_.active_fields();
@@ -637,7 +762,8 @@ void App::draw_status() {
     if (ImGui::BeginTable("active", 2, ImGuiTableFlags_SizingFixedFit)) {
         // The values wrap, so their column must take the remaining width: a
         // fitted column would shrink to nothing around wrapped text.
-        ImGui::TableSetupColumn("label", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("label", ImGuiTableColumnFlags_WidthFixed,
+                                ui::field_label_width() - ImGui::GetStyle().CellPadding.x * 2.0f);
         ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch);
         table_row("id", fields->id + " (\"" + fields->name + "\")");
         table_row("path", fields->path);
@@ -660,63 +786,145 @@ void App::draw_status() {
 }
 
 void App::draw_log() {
-    if (!ImGui::CollapsingHeader("Log", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (!ui::section("Log")) {
         return;
     }
+    const Palette& p = palette();
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, p.background);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, ImGui::GetStyle().FrameRounding);
     ImGui::BeginChild("log", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders,
                       ImGuiWindowFlags_HorizontalScrollbar);
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+    ImGui::PushFont(nullptr, font_size::small);
     const bool at_bottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY();
     for (const LogBuffer::Entry& entry : log_.entries()) {
-        const ImVec4 color = entry.level >= spdlog::level::err    ? palette().error
-                             : entry.level == spdlog::level::warn ? palette().warning
-                                                                  : palette().dim;
-        ImGui::TextColored(color, "%s %s", entry.time.c_str(), entry.text.c_str());
+        const ImVec4 color = entry.level >= spdlog::level::err    ? p.error
+                             : entry.level == spdlog::level::warn ? p.warning
+                                                                  : p.dim;
+        ImGui::TextColored(p.faint, "%s", entry.time.c_str());
+        ImGui::SameLine();
+        ImGui::TextColored(color, "%s", entry.text.c_str());
     }
     const std::uint64_t received = log_.received();
     if (received != log_seen_ && at_bottom) {
         ImGui::SetScrollHereY(1.0f);
     }
     log_seen_ = received;
+    ImGui::PopFont();
     ImGui::EndChild();
 }
 
+// No frame yet: the site's video placeholder. Faint diagonal stripes, a
+// round play badge, a title and an eyebrow.
+void App::draw_empty_preview() {
+    const Palette& p = palette();
+    ImGui::Spacing();
+    const ImVec2 min = ImGui::GetCursorScreenPos();
+    const ImVec2 available = ImGui::GetContentRegionAvail();
+    const ImVec2 max(min.x + available.x, min.y + available.y);
+    if (available.x < 1.0f || available.y < 1.0f) {
+        return;
+    }
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const float rounding = ImGui::GetStyle().FrameRounding;
+    draw->AddRectFilled(min, max, p.raised, rounding);
+    draw->PushClipRect(min, max, true);
+    const float step = 16.0f * ui_scale_;
+    for (float x = min.x - available.y; x < max.x; x += step) {
+        draw->AddLine(ImVec2(x, max.y), ImVec2(x + available.y, min.y),
+                      IM_COL32(255, 255, 255, 7), 5.0f * ui_scale_);
+    }
+    draw->PopClipRect();
+    draw->AddRect(min, max, p.border, rounding);
+
+    const ImVec2 center(min.x + available.x * 0.5f, min.y + available.y * 0.45f);
+    const float radius = 34.0f * ui_scale_;
+    draw->AddCircleFilled(center, radius, IM_COL32(20, 20, 20, 255));
+    draw->AddCircle(center, radius, p.border_strong, 0, 1.0f);
+    const float t = 10.0f * ui_scale_;
+    draw->AddTriangleFilled(ImVec2(center.x - t * 0.6f, center.y - t),
+                            ImVec2(center.x - t * 0.6f, center.y + t),
+                            ImVec2(center.x + t, center.y), ImGui::GetColorU32(p.dim));
+
+    const char* title = capture_ ? "Waiting for the first frame" : "Preview";
+    const char* hint = capture_ ? "Capture starting" : "Press Start capture";
+    ImGui::PushFont(fonts().strong, 17.0f);
+    const ImVec2 title_size = ImGui::CalcTextSize(title);
+    draw->AddText(ImVec2(center.x - title_size.x * 0.5f, center.y + radius + 18.0f * ui_scale_),
+                  ImGui::GetColorU32(p.soft), title);
+    ImGui::PopFont();
+    const float hint_y = center.y + radius + 18.0f * ui_scale_ + title_size.y + 8.0f * ui_scale_;
+    ImGui::SetCursorScreenPos(ImVec2(center.x - ui::eyebrow_width(hint) * 0.5f, hint_y));
+    ui::eyebrow(hint, p.faint);
+}
+
 void App::draw_preview() {
+    const Palette& p = palette();
+    // One row above the image, as tall as a button: the title, then what
+    // this frame's result says as pills, all centered on the row.
+    const float row_top = ImGui::GetCursorPosY();
+    const float row_height = ImGui::GetFrameHeight();
+    ImGui::PushFont(fonts().strong, font_size::eyebrow);
+    const float eyebrow_height = ImGui::GetTextLineHeight();
+    ImGui::PopFont();
+    ImGui::SetCursorPosY(row_top + (row_height - eyebrow_height) * 0.5f);
+    ui::eyebrow("Preview", p.dim);
+
     const ImTextureID texture = platform_.preview_texture();
     if (frame_.empty() || texture == ImTextureID{}) {
-        ImGui::TextColored(palette().dim, capture_ ? "Waiting for the first frame..."
-                                               : "Start the capture to see the preview.");
+        ImGui::SetCursorPosY(row_top + row_height + ImGui::GetStyle().ItemSpacing.y);
+        draw_empty_preview();
         return;
     }
 
-    if (ImGui::SmallButton("Save snapshot")) {
-        save_snapshot();
-    }
-    ImGui::SameLine();
-
-    // One line above the image: what this frame's result says.
+    // SameLine returns to the row's first item's top, so every pill sets
+    // its own.
+    const float pill_y = row_top + (row_height - ui::pill_height()) * 0.5f;
+    const auto next_pill = [&](float gap) {
+        ImGui::SameLine(0.0f, gap);
+        ImGui::SetCursorPosY(pill_y);
+    };
     const ScreenRegion& region = frame_region_;
-    std::string line = std::to_string(frame_.cols) + "x" + std::to_string(frame_.rows) + " at (" +
-                       std::to_string(region.left) + ", " + std::to_string(region.top) + ")";
+    char text[160];
+    next_pill(14.0f * ui_scale_);
+    std::snprintf(text, sizeof(text), "%dx%d at (%d, %d)", frame_.cols, frame_.rows, region.left,
+                  region.top);
+    ui::pill(text, ui::Pill::neutral);
+    const float gap = 8.0f * ui_scale_;
+    next_pill(gap);
     if (!result_.ran) {
-        line += session_.active() ? " | not run" : " | no model";
+        ui::pill(session_.active() ? "not run" : "no model", ui::Pill::warning);
     } else {
-        char text[160];
-        std::snprintf(text, sizeof(text), " | inference %.1f ms | %zu detections",
-                      result_.inference_ms, result_.detections.size());
-        line += text;
+        std::snprintf(text, sizeof(text), "%.1f ms", result_.inference_ms);
+        ui::pill(text, ui::Pill::on);
+        next_pill(gap);
+        std::snprintf(text, sizeof(text), "%zu detections", result_.detections.size());
+        ui::pill(text, ui::Pill::on);
+        next_pill(gap);
         if (result_.target) {
             const cv::Point screen = frame_to_screen(result_.target->center, region);
-            std::snprintf(text, sizeof(text), " | target (%d, %d), screen (%d, %d)",
-                          result_.target->center.x, result_.target->center.y, screen.x, screen.y);
-            line += text;
+            std::snprintf(text, sizeof(text), "target (%d, %d) \xE2\x86\x92 screen (%d, %d)",
+                          result_.target->center.x, result_.target->center.y, screen.x,
+                          screen.y);
+            ui::pill(text, ui::Pill::on, p.target);
         } else {
-            line += " | no target";
+            ui::pill("no target", ui::Pill::neutral);
         }
     }
     if (!capture_) {
-        line += " | stopped";
+        next_pill(gap);
+        ui::pill("stopped", ui::Pill::neutral);
     }
-    ImGui::TextUnformatted(line.c_str());
+    const char* save = "Save snapshot";
+    const float save_width =
+        ImGui::CalcTextSize(save).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+    ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - save_width);
+    ImGui::SetCursorPosY(row_top);
+    if (ImGui::Button(save)) {
+        save_snapshot();
+    }
+    ImGui::SetCursorPosY(row_top + row_height + ImGui::GetStyle().ItemSpacing.y * 2.0f);
 
     const ImVec2 available = ImGui::GetContentRegionAvail();
     const PreviewLayout layout =
@@ -727,24 +935,30 @@ void App::draw_preview() {
     const ImVec2 cursor = ImGui::GetCursorScreenPos();
     const ImVec2 top_left(cursor.x + layout.origin.x, cursor.y + layout.origin.y);
     const ImVec2 bottom_right(top_left.x + layout.size.width, top_left.y + layout.size.height);
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const float rounding = ImGui::GetStyle().FrameRounding;
     ImGui::SetCursorScreenPos(top_left);
-    ImGui::Image(texture, ImVec2(layout.size.width, layout.size.height));
+    ImGui::Dummy(ImVec2(layout.size.width, layout.size.height));
+    draw->AddImageRounded(texture, top_left, bottom_right, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
+                          IM_COL32_WHITE, rounding);
 
     // Overlays, in frame coordinates scaled onto the image.
     const auto map = [&](cv::Point2f point) {
         return ImVec2(top_left.x + point.x * layout.scale, top_left.y + point.y * layout.scale);
     };
-    ImDrawList* draw = ImGui::GetWindowDrawList();
     draw->PushClipRect(top_left, bottom_right, true);
 
     const ImVec2 reference = map(cv::Point2f(result_.reference));
     draw->AddCircle(reference, static_cast<float>(result_.max_distance) * layout.scale,
-                    palette().reference, 0, 1.5f);
-    const float arm = 8.0f * ui_scale_;
-    draw->AddLine(ImVec2(reference.x - arm, reference.y), ImVec2(reference.x + arm, reference.y),
-                  palette().reference, 1.5f);
-    draw->AddLine(ImVec2(reference.x, reference.y - arm), ImVec2(reference.x, reference.y + arm),
-                  palette().reference, 1.5f);
+                    p.reference, 0, 1.25f * ui_scale_);
+    const float arm = 9.0f * ui_scale_;
+    for (const auto& [color, width] : {std::pair<ImU32, float>{p.detection_shadow, 3.5f},
+                                       std::pair<ImU32, float>{IM_COL32_WHITE, 1.5f}}) {
+        draw->AddLine(ImVec2(reference.x - arm, reference.y),
+                      ImVec2(reference.x + arm, reference.y), color, width * ui_scale_);
+        draw->AddLine(ImVec2(reference.x, reference.y - arm),
+                      ImVec2(reference.x, reference.y + arm), color, width * ui_scale_);
+    }
 
     // Names from the model that produced the result: after a swap the held
     // frame is processed again before it is drawn, so they match.
@@ -753,34 +967,55 @@ void App::draw_preview() {
         active && result_.model_generation == session_.model_generation()
             ? &active->detector->class_names()
             : nullptr;
+    const float box_rounding = 4.0f * ui_scale_;
+    ImGui::PushFont(fonts().strong, font_size::small);
     for (const Detection& detection : result_.detections) {
         const cv::Rect& box = detection.bbox;
         const ImVec2 box_min = map(cv::Point2f(box.tl()));
         const ImVec2 box_max = map(cv::Point2f(box.br()));
-        draw->AddRect(box_min, box_max, palette().detection, 0.0f, 0, 2.0f);
+        draw->AddRect(box_min, box_max, p.detection_shadow, box_rounding, 0, 3.5f * ui_scale_);
+        draw->AddRect(box_min, box_max, p.detection, box_rounding, 0, 1.5f * ui_scale_);
 
         const bool named = names && detection.class_id >= 0 &&
                            static_cast<std::size_t>(detection.class_id) < names->size();
         const std::string name = named
                                      ? (*names)[static_cast<std::size_t>(detection.class_id)]
                                      : "class " + std::to_string(detection.class_id);
-        char label[160];
-        std::snprintf(label, sizeof(label), "%s %.2f", name.c_str(),
-                      static_cast<double>(detection.confidence));
-        const ImVec2 text_size = ImGui::CalcTextSize(label);
-        const ImVec2 label_min(box_min.x, box_min.y - text_size.y - 2.0f);
-        draw->AddRectFilled(label_min, ImVec2(label_min.x + text_size.x + 4.0f, box_min.y),
-                            palette().detection);
-        draw->AddText(ImVec2(label_min.x + 2.0f, label_min.y + 1.0f),
-                      palette().detection_label_text, label);
+        char score[16];
+        std::snprintf(score, sizeof(score), "%.2f", static_cast<double>(detection.confidence));
+        const ImVec2 name_size = ImGui::CalcTextSize(name.c_str());
+        const ImVec2 score_size = ImGui::CalcTextSize(score);
+        const float pad = 6.0f * ui_scale_;
+        const float gap = 5.0f * ui_scale_;
+        const ImVec2 label_min(box_min.x, box_min.y - name_size.y - pad * 1.2f);
+        const ImVec2 label_max(label_min.x + name_size.x + gap + score_size.x + pad * 2.0f,
+                               box_min.y - 3.0f * ui_scale_);
+        const float label_rounding = (label_max.y - label_min.y) * 0.5f;
+        draw->AddRectFilled(label_min, label_max, p.detection_label_bg, label_rounding);
+        draw->AddRect(label_min, label_max, IM_COL32(255, 255, 255, 40), label_rounding);
+        const float text_y = label_min.y + (label_max.y - label_min.y - name_size.y) * 0.5f;
+        draw->AddText(ImVec2(label_min.x + pad, text_y), p.detection_label_text, name.c_str());
+        draw->AddText(ImVec2(label_min.x + pad + name_size.x + gap, text_y),
+                      ImGui::GetColorU32(p.dim), score);
     }
+    ImGui::PopFont();
     if (result_.target) {
         const cv::Rect& box = result_.target->bbox;
-        draw->AddRect(map(cv::Point2f(box.tl())), map(cv::Point2f(box.br())), palette().target,
-                      0.0f, 0, 3.0f);
+        const ImVec2 box_min = map(cv::Point2f(box.tl()));
+        const ImVec2 box_max = map(cv::Point2f(box.br()));
+        for (int i = 3; i >= 1; --i) {
+            const float grow = static_cast<float>(i) * 2.0f * ui_scale_;
+            draw->AddRect(ImVec2(box_min.x - grow, box_min.y - grow),
+                          ImVec2(box_max.x + grow, box_max.y + grow),
+                          (p.target & ~IM_COL32_A_MASK) | IM_COL32(0, 0, 0, 30 * (4 - i)),
+                          box_rounding + grow, 0, 2.0f * ui_scale_);
+        }
+        draw->AddRect(box_min, box_max, p.target, box_rounding, 0, 2.5f * ui_scale_);
         const ImVec2 center = map(cv::Point2f(result_.target->center));
-        draw->AddLine(reference, center, palette().target, 2.0f);
-        draw->AddCircleFilled(center, 4.0f * ui_scale_, palette().target);
+        draw->AddLine(reference, center, p.target, 2.0f * ui_scale_);
+        draw->AddCircleFilled(center, 5.5f * ui_scale_, IM_COL32_WHITE);
+        draw->AddCircleFilled(center, 3.5f * ui_scale_, p.target);
     }
     draw->PopClipRect();
+    draw->AddRect(top_left, bottom_right, p.border_strong, rounding);
 }

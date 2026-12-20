@@ -53,6 +53,24 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// Inter and Anton from fonts\ next to the executable; Segoe UI, the site's
+// own fallback, from the Windows font folder if those are missing.
+FontFiles app_fonts() {
+    wchar_t buffer[MAX_PATH];
+    const DWORD length = ::GetModuleFileNameW(nullptr, buffer, MAX_PATH);
+    const std::filesystem::path exe =
+        length > 0 && length < MAX_PATH ? std::filesystem::path(buffer) : std::filesystem::path();
+    FontFiles files = bundled_fonts(exe.parent_path() / "fonts");
+    wchar_t windows[MAX_PATH];
+    const UINT windows_length = ::GetWindowsDirectoryW(windows, MAX_PATH);
+    if (windows_length > 0 && windows_length < MAX_PATH) {
+        const std::filesystem::path system_fonts = std::filesystem::path(windows) / "Fonts";
+        files.body[1] = (system_fonts / "segoeui.ttf").u8string();
+        files.strong[1] = (system_fonts / "seguisb.ttf").u8string();
+    }
+    return files;
+}
+
 // ---- Command line ----------------------------------------------------------
 
 struct Options {
@@ -279,6 +297,7 @@ int main(int argc, char** argv) {
         ImGuiIO& io = ImGui::GetIO();
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
         io.IniFilename = nullptr;
+        spdlog::info("{}", load_fonts(app_fonts()));
         apply_theme(ui_scale);
         ImGui_ImplWin32_Init(hwnd);
         ImGui_ImplDX11_Init(graphics.device.Get(), graphics.context.Get());

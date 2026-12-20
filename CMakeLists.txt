@@ -125,8 +125,12 @@ if(WIN32 OR FORCE_APP_BUILD_UI_SHOT)
         src/platform.hpp
         src/theme.cpp
         src/theme.hpp
+        src/widgets.cpp
+        src/widgets.hpp
     )
     target_link_libraries(app_ui PUBLIC app_core imgui::imgui ${OpenCV_LIBS})
+    # Inter and Anton (SIL Open Font License 1.1, licenses alongside).
+    set(FORCE_APP_FONTS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts")
 endif()
 
 # --- The app (Windows) ------------------------------------------------------
@@ -156,6 +160,11 @@ if(WIN32)
     # app does not depend on that.
     target_compile_definitions(force_app PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
     copy_onnxruntime_dlls(force_app)
+    # The app looks for its fonts in fonts\ next to force_app.exe.
+    add_custom_command(TARGET force_app POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${FORCE_APP_FONTS_DIR}"
+                $<TARGET_FILE_DIR:force_app>/fonts
+        COMMENT "Copying the fonts next to force_app")
 endif()
 
 # --- ui_shot (Linux) --------------------------------------------------------
@@ -165,6 +174,7 @@ if(FORCE_APP_BUILD_UI_SHOT AND NOT WIN32)
     find_package(X11 REQUIRED)
     add_executable(ui_shot tools/ui_shot.cpp)
     target_link_libraries(ui_shot PRIVATE app_ui OpenGL::GL X11::X11)
+    target_compile_definitions(ui_shot PRIVATE FORCE_APP_FONTS_DIR="${FORCE_APP_FONTS_DIR}")
 endif()
 
 # --- Tests ------------------------------------------------------------------

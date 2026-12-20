@@ -60,6 +60,7 @@ private:
     void save_snapshot();
     void count_frame();
 
+    void draw_header();
     void draw_capture_controls();
     void draw_model_controls();
     void draw_errors();
@@ -69,6 +70,7 @@ private:
     void draw_status();
     void draw_log();
     void draw_preview();
+    void draw_empty_preview();
 
     DetectionSession& session_;
     LogBuffer& log_;

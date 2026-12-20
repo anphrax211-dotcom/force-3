@@ -13,7 +13,8 @@ nothing in, any other application.
 | `src/main.cpp` | Command line, window, ImGui setup and the loop (Windows only) |
 | `src/app.hpp`, `.cpp` | `App`: the UI panels, capture, snapshots, and each frame's capture → detect step (portable, through `Platform`) |
 | `src/platform.hpp` | `Platform` and `FrameSource`: what `App` needs from the system (capture, preview texture, window position) |
-| `src/theme.hpp`, `.cpp` | The ImGui style and the colors the app draws with |
+| `src/theme.hpp`, `.cpp` | The ImGui style, the colors the app draws with, and font loading |
+| `src/widgets.hpp`, `.cpp` | The app's own controls on top of ImGui: the chrome button, range sliders, section headings, pills, message boxes |
 | `src/win32_platform.hpp`, `.cpp` | `Platform` for Windows: force's `ScreenCapture`, the preview texture, the window (Windows only) |
 | `src/graphics.hpp`, `.cpp` | The Direct3D 11 device and swap chain (Windows only) |
 | `src/preview_texture.hpp`, `.cpp` | Copies each captured frame into a dynamic D3D11 texture for `ImGui::Image` (Windows only) |
@@ -23,6 +24,7 @@ nothing in, any other application.
 | `src/json_export.hpp`, `.cpp` | The JSON for **Copy as preset** and for snapshots (portable) |
 | `src/geometry.hpp`, `.cpp` | Screen ↔ capture-region coordinates, overlap, region centering, preview scaling (portable) |
 | `src/log_buffer.hpp`, `.cpp` | spdlog sink that keeps recent log lines for the window and spots force's capture-loss reports (portable) |
+| `assets/fonts/` | Inter and Anton, with their licenses (SIL Open Font License 1.1). The build copies them to `fonts\` next to `force_app.exe` |
 | `tests/app_core_test.cpp` | Tests for the portable code, with small synthetic models |
 | `tests/data/`, `tests/make_test_models.py` | Those models, their `models.json`/`presets.json`, and the script that makes them |
 | `.github/workflows/windows.yml` | Windows build, tests and smoke run on GitHub Actions; uploads `force_app.exe` |
@@ -82,7 +84,8 @@ ctest --test-dir build -C Release        # app_core_test
   CMakeLists files, unchanged. Only their libraries (`screen_capture`,
   `detector`) are built; their test harnesses stay out of the default build.
 - The build copies the ONNX Runtime DLLs (the CUDA provider's included) next to
-  `force_app.exe` and `app_core_test.exe`.
+  `force_app.exe` and `app_core_test.exe`, and `assets/fonts` to `fonts\`
+  next to `force_app.exe`.
 - Without vcpkg's imgui, CMake fetches Dear ImGui v1.93.1 and builds its Win32
   and DX11 backends itself.
 - No Windows machine to build on: every push builds the app on GitHub
@@ -108,7 +111,8 @@ xvfb-run -s "-screen 0 2560x1600x24" build/ui_shot --models tests/data/models.js
 ```
 
 `--size 1400x860` (the app's default window) and `--scale` (1 = 96 DPI) set
-the size; `--help` lists the rest. CMake fetches Dear ImGui v1.93.1 for it;
+the size; `--fonts <dir>` picks the fonts (default `assets/fonts`); `--help`
+lists the rest. CMake fetches Dear ImGui v1.93.1 for it;
 the Windows build uses vcpkg's imgui, so the two can differ slightly.
 
 ## Run
@@ -143,23 +147,36 @@ the Windows build uses vcpkg's imgui, so the two can differ slightly.
 
 ## The window
 
+Black and silver: Inter for text, Anton for the name in the corner. The fonts
+load from `fonts\` next to `force_app.exe`; without that folder the app uses
+Windows' Segoe UI, and failing that ImGui's own font. The console's
+`fonts: ...` line says which files it loaded.
+
+A header row, then two panels. The header shows the running model and its
+execution provider, the capture numbers and the capture state. The left panel
+holds the controls in folding sections (click a heading to fold it). The right
+panel is the preview. The line between the panels can be dragged to widen the
+controls.
+
 ### Capture
 
 **Start capture** creates a `ScreenCapture` for the region in the *Capture
-region* panel. **Stop capture** destroys it (and with it the Desktop
-Duplication session). The line under the button shows:
+region* section. **Stop capture** destroys it (and with it the Desktop
+Duplication session). The header's right end shows the state:
 
-| Text | Meaning |
+| Header | Meaning |
 | --- | --- |
-| `Capturing: N frames/s, wait W ms, copy C ms` | New frames are arriving. *frames/s* counts frames `grab()` returned (only changed ones). *wait* and *copy* are force's `get_avg_wait_ms()` and `get_avg_copy_ms()`. |
-| `Capturing; nothing changed in the region for N s` | `grab()` has returned `false` for over a second: a static screen, or only pointer moves or changes outside the region. Normal; the last frame stays on screen. |
-| `Capture interrupted N s ago; force is retrying:` + force's message | force logged lost access or a failed reinitialization (resolution or orientation change, UAC prompt, secure desktop, a full-screen exclusive app) and no frame has arrived since. force retries by itself. The line clears on the next frame, or when force logs `Desktop Duplication recovered`. |
-| `Capture starting...` | Started, no frame yet. |
+| `LIVE`, `N fps · wait W ms · copy C ms` | New frames are arriving. *fps* counts frames `grab()` returned (only changed ones). *wait* and *copy* are force's `get_avg_wait_ms()` and `get_avg_copy_ms()`. |
+| `IDLE`, `no change for N s` | `grab()` has returned `false` for over a second: a static screen, or only pointer moves or changes outside the region. Normal; the last frame stays on screen. |
+| `INTERRUPTED`, `N s ago` | force logged lost access or a failed reinitialization (resolution or orientation change, UAC prompt, secure desktop, a full-screen exclusive app) and no frame has arrived since. A yellow box under the button gives force's message. force retries by itself. This clears on the next frame, or when force logs `Desktop Duplication recovered`. |
+| `STARTING` | Started, no frame yet. |
+| `STOPPED` | Not capturing. |
 
 A `ScreenCapture` that cannot be created (for example a region outside the
-monitor) shows its error in red under the dropdowns. The app keeps running.
+monitor) shows its error in a red box under the button. The app keeps
+running.
 
-A warning under the state line shows while this window overlaps the capture
+A yellow box under the button shows while this window overlaps the capture
 region (the region in use, or the one the next start will use).
 
 ### Model dropdown
@@ -175,7 +192,7 @@ Lists every model in `models.json` as `name (id)`. Choosing one:
   choice replaces a pending one: the latest wins.
 - **The model already running**: cancels any pending build and clears the
   preset, so every class is reported again. Nothing is rebuilt.
-- **A build that fails**: the error is shown in red and logged, and the
+- **A build that fails**: the error is shown in a red box and logged, and the
   current model keeps running. The app never exits on a failed build.
 
 ### Preset dropdown
@@ -208,10 +225,11 @@ entry changed, choose it again.
 the frame's shorter side). They apply from the next frame, also to the frame
 already on screen. A preset overwrites them, and they can be changed after it.
 
-**All classes**, unchecked, lists the running model's classes with a checkbox
-each: only checked classes are reported. At least one stays checked (an empty
-filter means every class in force-2's `ClassFilter`). A preset or a model
-change replaces the selection.
+**All** (on the *classes* row), unchecked, lists the running model's classes
+with a checkbox each: only checked classes are reported. At least one stays
+checked (an empty filter means every class in force-2's `ClassFilter`), so the
+last checked class is greyed out. A preset or a model change replaces the
+selection.
 
 **Copy as preset** puts a `presets.json` entry with the current settings on
 the clipboard: the name typed next to it (default `<model id>-custom`), the
@@ -228,10 +246,10 @@ not know. The entry loads back through force-2's loader
 calls `ScreenCapture::set_region()` while capturing. A region it rejects is
 shown as an error, and the edit fields go back to the region in use. Stopped,
 **Set region** sets the region the next **Start capture** uses. **Center on
-reference point** centers a region of the current size on the reference point
+reference** centers a region of the current size on the reference point
 and keeps it on the monitor.
 
-**Custom reference point** sets the screen point targets are measured from.
+**Custom point** (on the *reference* row) sets the screen point targets are measured from.
 The default is the primary monitor's center. A warning shows when the point is
 outside the captured region.
 
@@ -251,7 +269,7 @@ active model [preset 'b-green' (model 'game_b')]: 'game_b' ("Game B", tests/data
 
 ### Errors and log
 
-Errors show in red under the dropdowns: a registry that did not load, the
+Errors show in red boxes under the Start/Stop button: a registry that did not load, the
 last failed build or preset, and capture, preview and snapshot errors (all but
 the first with **Dismiss**). The last copy, reload or snapshot is confirmed in
 green. *Log* shows the last 500 log lines, from all threads.
@@ -260,9 +278,10 @@ green. *Log* shows the last 500 log lines, from all threads.
 
 The captured frame, scaled to fit (at most 2×), with every detection (box,
 class name, confidence), the target in red with a line from the reference
-point, and the reference point with the max-distance circle. The line above
-gives the frame size and position, the inference time, the detection count,
-and the target in both frame and screen coordinates.
+point, and the reference point with the max-distance circle. The labels above
+it give the frame size and position, the inference time, the detection count,
+and the target in both frame and screen coordinates. Before the first frame
+the panel shows a placeholder.
 
 **Save snapshot** writes the frame as captured (no overlay) to
 `snapshots\snapshot-<date>-<time>-<n>.png` under the current folder, and next
@@ -334,7 +353,7 @@ and on demand, on a GitHub-hosted `windows-latest` runner:
    Duplication does not work on the runner's display, the summary line says so
    and the step still passes; a crash or a hang fails it.
 4. Uploads `force-app-windows-x64` (kept 7 days): `force_app.exe`, the DLLs it
-   needs, and the test models.
+   needs, its `fonts` folder, and the test models.
 
 Each step's result also appears as an annotation on the commit's check, and a
 failure adds the failing lines.
@@ -390,6 +409,11 @@ Checked in a Linux environment (no Windows, no GPU, no display):
 - The window, rendered with `ui_shot` at scale 1 and 1.5 and looked at. That
   found layout bugs since fixed: the Active model table's value column shrank
   to one character, and three lines of text ran past the panel's edge.
+- The black-and-silver look and its fonts, rendered the same way, running and
+  stopped, at 1400×860 and 1400×1300: no clipped text, the slider handles
+  stay clear of their values, the header and preview rows line up. Like the
+  rest of the window, it has not been seen on Windows yet (the smoke run's
+  `fonts` annotation will say which fonts the Windows build loaded).
 
 Checked on GitHub Actions (`windows-latest`, no GPU, no one watching the
 screen), on the commit that added the features above:

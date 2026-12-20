@@ -52,6 +52,7 @@ struct Options {
     std::string preset;
     std::string image;  // the stand-in screen; a drawn one when empty
     std::string out = "ui_shot.png";
+    std::string fonts = FORCE_APP_FONTS_DIR;  // assets/fonts
     int width = 1400;
     int height = 860;
     float scale = 1.0f;
@@ -70,6 +71,7 @@ void usage() {
         "  --size <w>x<h>      window size at scale 1 (default 1400x860)\n"
         "  --scale <s>         UI scale, as for a DPI of 96*s (default 1)\n"
         "  --seconds <s>       run this long after the model loads (default 1.5)\n"
+        "  --fonts <dir>       Inter and Anton (default: the source tree's assets/fonts)\n"
         "  --out <png>         output (default ui_shot.png)\n");
 }
 
@@ -100,6 +102,8 @@ bool parse(int argc, char** argv, Options& options) {
             options.image = value;
         } else if (arg == "--out") {
             options.out = value;
+        } else if (arg == "--fonts") {
+            options.fonts = value;
         } else if (arg == "--size") {
             if (std::sscanf(value.c_str(), "%dx%d", &options.width, &options.height) != 2 ||
                 options.width <= 0 || options.height <= 0) {
@@ -321,6 +325,7 @@ int main(int argc, char** argv) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.DisplaySize = ImVec2(static_cast<float>(width), static_cast<float>(height));
+    spdlog::info("{}", load_fonts(bundled_fonts(options.fonts)));
     apply_theme(options.scale);
     ImGui_ImplOpenGL3_Init();
 

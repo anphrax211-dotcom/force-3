@@ -119,6 +119,10 @@ jobs:
           status=${PIPESTATUS[0]}
           summary=$(grep -E 'force-app ran' ../../smoke.log | tail -n 1)
           echo "::notice title=smoke run::exit $status: ${summary:-no summary line}"
+          # Which fonts the window loaded: the bundled ones next to the exe,
+          # Segoe UI, or ImGui's own.
+          fonts=$(grep -oE 'fonts: .*' ../../smoke.log | tail -n 1)
+          echo "::notice title=fonts::${fonts:-no fonts line}"
           exit "$status"
 
       - name: Report failures
@@ -141,6 +145,7 @@ jobs:
           trap 'echo "::error title=$GITHUB_JOB step::$BASH_COMMAND exited with $?"' ERR
           mkdir -p package/force-app
           cp build/Release/force_app.exe build/Release/*.dll package/force-app/
+          cp -r build/Release/fonts package/force-app/fonts
           cp -r tests/data package/force-app/test-data
           ls package/force-app
 
