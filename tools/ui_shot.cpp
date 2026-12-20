@@ -76,6 +76,10 @@ void usage() {
 bool parse(int argc, char** argv, Options& options) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+            usage();
+            std::exit(0);
+        }
         if (arg == "--capture") {
             options.capture = true;
             continue;

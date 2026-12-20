@@ -11,9 +11,13 @@ nothing in, any other application.
 | Path | Contents |
 | --- | --- |
 | `src/main.cpp` | Command line, window, ImGui setup and the loop (Windows only) |
-| `src/app.hpp`, `.cpp` | `App`: the UI panels, capture, snapshots, and each frame's capture → detect step (Windows only) |
+| `src/app.hpp`, `.cpp` | `App`: the UI panels, capture, snapshots, and each frame's capture → detect step (portable, through `Platform`) |
+| `src/platform.hpp` | `Platform` and `FrameSource`: what `App` needs from the system (capture, preview texture, window position) |
+| `src/theme.hpp`, `.cpp` | The ImGui style and the colors the app draws with |
+| `src/win32_platform.hpp`, `.cpp` | `Platform` for Windows: force's `ScreenCapture`, the preview texture, the window (Windows only) |
 | `src/graphics.hpp`, `.cpp` | The Direct3D 11 device and swap chain (Windows only) |
 | `src/preview_texture.hpp`, `.cpp` | Copies each captured frame into a dynamic D3D11 texture for `ImGui::Image` (Windows only) |
+| `tools/ui_shot.cpp` | Renders the app's window to a PNG on Linux, see [Looking at the window without Windows](#looking-at-the-window-without-windows) |
 | `src/session.hpp`, `.cpp` | `DetectionSession`: model and preset selection, the frame-boundary swap, target classes, `infer()` + `select_target()` per frame, the status fields (portable) |
 | `src/capture_status.hpp`, `.cpp` | The capture state shown in the window: running, idle, interrupted (portable) |
 | `src/json_export.hpp`, `.cpp` | The JSON for **Copy as preset** and for snapshots (portable) |
@@ -87,6 +91,25 @@ ctest --test-dir build -C Release        # app_core_test
   `cmake -B build -S . -DONNXRUNTIME_ROOT=<onnxruntime-linux-x64-...>` and
   `cmake --build build --target app_core_test`. `force_app` and force's
   `screen_capture` are skipped there.
+
+### Looking at the window without Windows
+
+`ui_shot` runs the app's own `App`, theme and `DetectionSession` on Linux with
+ImGui's OpenGL 3 backend, and writes the window to a PNG. Only the platform
+differs: the captured screen is a still image (a drawn one by default, or
+`--image`), so the capture's frames/s and timings describe that stand-in.
+
+```sh
+sudo apt install xvfb libgl-dev libx11-dev
+cmake -B build -S . -DONNXRUNTIME_ROOT=<onnxruntime-linux-x64-...> -DFORCE_APP_BUILD_UI_SHOT=ON
+cmake --build build --target ui_shot
+xvfb-run -s "-screen 0 2560x1600x24" build/ui_shot --models tests/data/models.json \
+  --presets tests/data/presets.json --preset a-all --capture --scale 1.5 --out window.png
+```
+
+`--size 1400x860` (the app's default window) and `--scale` (1 = 96 DPI) set
+the size; `--help` lists the rest. CMake fetches Dear ImGui v1.93.1 for it;
+the Windows build uses vcpkg's imgui, so the two can differ slightly.
 
 ## Run
 
@@ -364,6 +387,9 @@ Checked in a Linux environment (no Windows, no GPU, no display):
   builds of those are available here). Its only unresolved symbols were
   OpenCV's and ONNX Runtime's. All Direct3D 11, DXGI, DWM and Win32 symbols
   resolved.
+- The window, rendered with `ui_shot` at scale 1 and 1.5 and looked at. That
+  found layout bugs since fixed: the Active model table's value column shrank
+  to one character, and three lines of text ran past the panel's edge.
 
 Checked on GitHub Actions (`windows-latest`, no GPU, no one watching the
 screen), on the commit that added the features above:
