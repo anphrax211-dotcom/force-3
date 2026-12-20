@@ -215,7 +215,7 @@ bool track(float fraction, const char* text, Slide&& slide) {
     const float inset = 6.0f * scale();
     const float x = std::clamp(filled, min.x + 2.0f * scale(), max.x - 2.0f * scale());
     const float center = (min.x + max.x) * 0.5f;
-    const float text_half = ImGui::CalcTextSize(text).x * 0.5f + 6.0f * scale();
+    const float text_half = ImGui::CalcTextSize(text).x * 0.5f + 10.0f * scale();
     if (x < center - text_half || x > center + text_half) {
         list->AddLine(ImVec2(x, min.y + inset), ImVec2(x, max.y - inset),
                       ImGui::GetColorU32(rgb(0xe7e7e7)), 2.0f * scale());
@@ -319,6 +319,52 @@ void field(const char* label) {
     ImGui::TextColored(palette().dim, "%s", label);
     ImGui::SameLine(x + field_label_width());
     ImGui::SetNextItemWidth(-FLT_MIN);
+}
+
+bool segmented(const char* id, const char* const* labels, int count, int* index) {
+    const Palette& p = palette();
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const ImVec2 min = ImGui::GetCursorScreenPos();
+    const ImVec2 size(ImGui::CalcItemWidth(), ImGui::GetFrameHeight());
+    const ImVec2 max(min.x + size.x, min.y + size.y);
+    ImDrawList* list = ImGui::GetWindowDrawList();
+    list->AddRectFilled(min, max, ImGui::GetColorU32(ImGuiCol_FrameBg), style.FrameRounding);
+    list->AddRect(min, max, ImGui::GetColorU32(ImGuiCol_Border), style.FrameRounding);
+
+    ImGui::PushID(id);
+    bool changed = false;
+    const float inset = 3.0f * scale();
+    const float width = size.x / static_cast<float>(std::max(1, count));
+    for (int i = 0; i < count; ++i) {
+        const ImVec2 cell_min(min.x + width * static_cast<float>(i), min.y);
+        ImGui::SetCursorScreenPos(cell_min);
+        ImGui::PushID(i);
+        if (ImGui::InvisibleButton("##segment", ImVec2(width, size.y)) && *index != i) {
+            *index = i;
+            changed = true;
+        }
+        const bool hovered = ImGui::IsItemHovered();
+        ImGui::PopID();
+        const bool chosen = *index == i;
+        const ImVec2 a(cell_min.x + inset, cell_min.y + inset);
+        const ImVec2 b(cell_min.x + width - inset, cell_min.y + size.y - inset);
+        const float rounding = std::max(0.0f, style.FrameRounding - inset);
+        if (chosen) {
+            list->AddRectFilled(a, b, ImGui::GetColorU32(rgb(0xc5c5c5, 28)), rounding);
+            list->AddRect(a, b, ImGui::GetColorU32(rgb(0xc5c5c5, 51)), rounding);
+        } else if (hovered) {
+            list->AddRectFilled(a, b, ImGui::GetColorU32(rgb(0xffffff, 8)), rounding);
+        }
+        ImGui::PushFont(chosen ? fonts().strong : nullptr, 0.0f);
+        const ImVec2 text = ImGui::CalcTextSize(labels[i]);
+        list->AddText(ImVec2(cell_min.x + (width - text.x) * 0.5f, min.y + (size.y - text.y) * 0.5f),
+                      ImGui::GetColorU32(chosen ? p.text : (hovered ? p.soft : p.dim)), labels[i]);
+        ImGui::PopFont();
+    }
+    ImGui::PopID();
+    ImGui::SetCursorScreenPos(min);
+    ImGui::Dummy(size);
+    return changed;
 }
 
 namespace {

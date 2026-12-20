@@ -43,6 +43,15 @@ public:
     bool capturing() const { return capture_ != nullptr; }
     void set_ui_scale(float scale) { ui_scale_ = scale; }
 
+    // The screen and game resolutions (see Resolution). set_resolution() saves
+    // them to the settings file, if one is in use.
+    const Resolution& resolution() const { return resolution_; }
+    void set_resolution(const Resolution& resolution);
+    // Loads the display settings from `path` if it exists (a file that does
+    // not load is reported in the window, and the defaults stay), and saves
+    // them there from now on.
+    void use_settings_file(std::string path);
+
     // One line for --exit-after: what ran, for a smoke test's log.
     std::string summary(double seconds, std::uint64_t iterations) const;
 
@@ -52,6 +61,16 @@ private:
     CaptureStatus status() const;
     // The region in use while capturing, else the one the next start uses.
     ScreenRegion region_in_use() const;
+    Stretch stretch() const { return stretch_of(resolution_); }
+    // The FOV circle's radius in screen pixels: max_distance, or when that is
+    // automatic (-1) the largest circle on the screen.
+    int fov_radius() const;
+    // The capture region the FOV circle asks for.
+    ScreenRegion fov_capture_region() const;
+    // Moves the capture region to the FOV's, at most every quarter second
+    // while the circle is being resized.
+    void follow_fov();
+    void take_preset_region(const ScreenRegion& region);
 
     void stop_capture();
     void apply_region(const ScreenRegion& region);
@@ -66,7 +85,9 @@ private:
     void draw_errors();
     void draw_tuning();
     void draw_classes();
-    void draw_region_controls();
+    void draw_fov_controls();
+    void draw_fov_map();
+    void draw_resolution_controls();
     void draw_status();
     void draw_log();
     void draw_preview();
@@ -83,7 +104,23 @@ private:
 
     std::unique_ptr<FrameSource> capture_;
     Clock::time_point capture_started_{};
-    ScreenRegion region_edit_;
+    ScreenRegion region_edit_;  // the region the next start uses
+
+    Resolution resolution_;
+    std::string settings_path_;  // empty: the display settings are not saved
+    int screen_edit_[2] = {0, 0};
+    int game_edit_[2] = {0, 0};
+    bool custom_game_ = false;  // the game size is typed in
+    // Resizing the FOV: by dragging its map (the radius it started from and
+    // the screen pixels dragged since) or its slider.
+    bool fov_editing_ = false;
+    int fov_drag_start_ = 0;
+    float fov_dragged_ = 0.0f;
+    Clock::time_point region_applied_at_{};
+    // A region set_region() refused, and the desktop size then: not tried
+    // again until one of them changes.
+    std::optional<ScreenRegion> rejected_region_;
+    cv::Size rejected_desktop_;
 
     cv::Mat frame_;    // the last delivered frame
     cv::Mat grabbed_;  // grab()'s target, swapped with frame_ on delivery

@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <stdexcept>
 #include <utility>
 
 namespace {
@@ -154,6 +155,8 @@ std::string snapshot_json(const SnapshotInfo& info, const FrameResult& result) {
     out += "  \"ran\": " + std::string(result.ran ? "true" : "false") + ",\n";
     if (result.ran) {
         out += "  \"radius\": " + std::to_string(result.max_distance) + ",\n";
+        out += "  \"stretch\": { \"x\": " + number(result.stretch.x) +
+               ", \"y\": " + number(result.stretch.y) + " },\n";
         out += "  \"inference_ms\": " + number(result.inference_ms) + ",\n";
     }
     out += "  \"reference\": " + point(result.reference) + ",\n";
@@ -168,4 +171,65 @@ std::string snapshot_json(const SnapshotInfo& info, const FrameResult& result) {
         out += ",\n  \"target\": " + detection_json(*result.target, info);
     }
     return out + "\n}\n";
+}
+
+namespace {
+
+std::string size_json(cv::Size size) {
+    return "[" + std::to_string(size.width) + ", " + std::to_string(size.height) + "]";
+}
+
+cv::Size size_field(const cv::FileNode& node, const char* name) {
+    constexpr int kMaxSide = 16384;
+    if (!node.isSeq() || node.size() != 2 || !node[0].isInt() || !node[1].isInt()) {
+        throw std::runtime_error(std::string("\"") + name + "\" must be [width, height]");
+    }
+    const cv::Size size(static_cast<int>(node[0]), static_cast<int>(node[1]));
+    if (size.width < 1 || size.height < 1 || size.width > kMaxSide || size.height > kMaxSide) {
+        throw std::runtime_error(std::string("\"") + name + "\" must be 1 to " +
+                                 std::to_string(kMaxSide) + " pixels each way, got " +
+                                 size_json(size));
+    }
+    return size;
+}
+
+}  // namespace
+
+std::string to_json(const Resolution& resolution) {
+    std::string out = "{ \"screen\": " + size_json(resolution.screen);
+    if (resolution.game.width > 0 && resolution.game.height > 0) {
+        out += ", \"game\": " + size_json(resolution.game);
+    }
+    out += std::string(", \"scaling\": ") +
+           (resolution.scaling == Scaling::black_bars ? "\"black_bars\"" : "\"stretched\"");
+    return out + " }\n";
+}
+
+Resolution resolution_from_json(const std::string& text) {
+    try {
+        cv::FileStorage file(text, cv::FileStorage::READ | cv::FileStorage::MEMORY |
+                                       cv::FileStorage::FORMAT_JSON);
+        if (!file.isOpened()) {
+            throw std::runtime_error("not a JSON object");
+        }
+        Resolution resolution;
+        resolution.screen = size_field(file["screen"], "screen");
+        const cv::FileNode game = file["game"];
+        if (!game.empty()) {
+            resolution.game = size_field(game, "game");
+        }
+        const cv::FileNode scaling = file["scaling"];
+        if (!scaling.empty()) {
+            const std::string name = scaling.isString() ? static_cast<std::string>(scaling) : "";
+            if (name == "black_bars") {
+                resolution.scaling = Scaling::black_bars;
+            } else if (name != "stretched") {
+                throw std::runtime_error(
+                    "\"scaling\" must be \"stretched\" or \"black_bars\"");
+            }
+        }
+        return resolution;
+    } catch (const cv::Exception& e) {
+        throw std::runtime_error(std::string("not valid JSON: ") + e.what());
+    }
 }

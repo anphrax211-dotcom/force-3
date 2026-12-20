@@ -22,7 +22,8 @@
 struct Tuning {
     float conf = 0.25f;
     float iou = 0.45f;
-    int max_distance = -1;  // -1: half the shorter side of the frame
+    // Screen pixels (see Stretch). -1: half the shorter side of the frame.
+    int max_distance = -1;
 };
 
 bool operator==(const Tuning& lhs, const Tuning& rhs);
@@ -34,7 +35,8 @@ struct FrameResult {
     std::vector<Detection> detections;  // frame coordinates, most confident first
     std::optional<Detection> target;
     cv::Point reference;  // where targets are measured from, frame coordinates
-    int max_distance = 0;  // the radius used, in pixels
+    int max_distance = 0;  // the radius used, in screen pixels
+    Stretch stretch;       // screen pixels per frame pixel, for the distances
     double inference_ms = 0.0;
 
     // What produced it; see DetectionSession::is_current().
@@ -42,6 +44,14 @@ struct FrameResult {
     std::uint64_t settings_version = 0;
     Tuning tuning;
 };
+
+// force-2's select_target(), with distances measured in screen pixels: each
+// center and `reference` (frame coordinates) are scaled by `stretch` and
+// rounded to the nearest pixel first. The detection returned is the
+// unscaled one. With a 1 x 1 stretch, exactly select_target().
+std::optional<Detection> select_target_on_screen(const std::vector<Detection>& detections,
+                                                 cv::Point reference, int max_distance,
+                                                 Stretch stretch);
 
 // The active model's fields, as the status line and the log line show them.
 struct ActiveFields {
@@ -105,7 +115,10 @@ public:
 
     // Runs the active model on `frame` and selects the detection nearest to
     // `reference`, which must be in frame coordinates (see screen_to_frame()).
-    FrameResult process(const cv::Mat& frame, cv::Point reference);
+    // Distances, max_distance included, are in screen pixels: frame pixels
+    // scaled by `stretch` (select_target_on_screen()). An automatic
+    // max_distance is half the shorter side of the frame as the screen shows it.
+    FrameResult process(const cv::Mat& frame, cv::Point reference, Stretch stretch = Stretch{});
 
     // Whether `result` reflects the current model, preset and tuning. If not,
     // a frame that has not changed should be processed again.

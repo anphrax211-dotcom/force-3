@@ -3,6 +3,8 @@
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 
+#include <cmath>
+#include <cstddef>
 #include <exception>
 #include <utility>
 
@@ -131,13 +133,45 @@ bool DetectionSession::poll() {
     return true;
 }
 
-FrameResult DetectionSession::process(const cv::Mat& frame, cv::Point reference) {
+std::optional<Detection> select_target_on_screen(const std::vector<Detection>& detections,
+                                                 cv::Point reference, int max_distance,
+                                                 Stretch stretch) {
+    if (stretch.identity()) {
+        return OnnxDetector::select_target(detections, reference, max_distance);
+    }
+    const auto to_screen = [&](cv::Point point) {
+        return cv::Point(static_cast<int>(std::lround(point.x * stretch.x)),
+                         static_cast<int>(std::lround(point.y * stretch.y)));
+    };
+    std::vector<Detection> scaled = detections;
+    for (Detection& detection : scaled) {
+        detection.center = to_screen(detection.center);
+    }
+    const std::optional<Detection> best =
+        OnnxDetector::select_target(scaled, to_screen(reference), max_distance);
+    if (!best) {
+        return std::nullopt;
+    }
+    // select_target() returns the earliest of equally near detections, so the
+    // first one at its center is the one it chose.
+    for (std::size_t i = 0; i < scaled.size(); ++i) {
+        if (scaled[i].center == best->center) {
+            return detections[i];
+        }
+    }
+    return std::nullopt;
+}
+
+FrameResult DetectionSession::process(const cv::Mat& frame, cv::Point reference,
+                                      Stretch stretch) {
     FrameResult result;
     result.model_generation = generation_;
     result.settings_version = settings_version_;
     result.tuning = tuning_;
     result.reference = reference;
-    result.max_distance = effective_max_distance(tuning_.max_distance, frame.size());
+    result.stretch = stretch;
+    result.max_distance =
+        effective_max_distance(tuning_.max_distance, to_screen_size(frame.size(), stretch));
     if (!active_ || frame.empty()) {
         return result;
     }
@@ -154,7 +188,8 @@ FrameResult DetectionSession::process(const cv::Mat& frame, cv::Point reference)
     result.inference_ms =
         std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     result.ran = true;
-    result.target = OnnxDetector::select_target(result.detections, reference, result.max_distance);
+    result.target =
+        select_target_on_screen(result.detections, reference, result.max_distance, stretch);
     return result;
 }
 

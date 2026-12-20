@@ -21,8 +21,8 @@ nothing in, any other application.
 | `tools/ui_shot.cpp` | Renders the app's window to a PNG on Linux, see [Looking at the window without Windows](#looking-at-the-window-without-windows) |
 | `src/session.hpp`, `.cpp` | `DetectionSession`: model and preset selection, the frame-boundary swap, target classes, `infer()` + `select_target()` per frame, the status fields (portable) |
 | `src/capture_status.hpp`, `.cpp` | The capture state shown in the window: running, idle, interrupted (portable) |
-| `src/json_export.hpp`, `.cpp` | The JSON for **Copy as preset** and for snapshots (portable) |
-| `src/geometry.hpp`, `.cpp` | Screen ↔ capture-region coordinates, overlap, region centering, preview scaling (portable) |
+| `src/json_export.hpp`, `.cpp` | The JSON for **Copy as preset**, snapshots and `force-app.json` (portable) |
+| `src/geometry.hpp`, `.cpp` | Screen ↔ capture-region coordinates, overlap, region centering, preview scaling, stretched resolutions and the FOV region (portable) |
 | `src/log_buffer.hpp`, `.cpp` | spdlog sink that keeps recent log lines for the window and spots force's capture-loss reports (portable) |
 | `assets/fonts/` | Inter and Anton, with their licenses (SIL Open Font License 1.1). The build copies them to `fonts\` next to `force_app.exe` |
 | `tests/app_core_test.cpp` | Tests for the portable code, with small synthetic models |
@@ -111,7 +111,11 @@ xvfb-run -s "-screen 0 2560x1600x24" build/ui_shot --models tests/data/models.js
 ```
 
 `--size 1400x860` (the app's default window) and `--scale` (1 = 96 DPI) set
-the size; `--fonts <dir>` picks the fonts (default `assets/fonts`); `--help`
+the size; `--fonts <dir>` picks the fonts (default `assets/fonts`). `--game
+1440x1080` (with `--bars` for black bars) renders a stretched game: the
+stand-in screen is scaled to that size, as the desktop is while such a game
+runs. `--fov <px>` sets the FOV, and `--drag <x>,<y>,<dy>` sends a mouse press,
+move and release through ImGui, for checking the FOV map's drag. `--help`
 lists the rest. CMake fetches Dear ImGui v1.93.1 for it;
 the Windows build uses vcpkg's imgui, so the two can differ slightly.
 
@@ -129,7 +133,7 @@ the Windows build uses vcpkg's imgui, so the two can differ slightly.
 | `--model <id>` | Start building this model at startup. |
 | `--preset <name>` | Apply this preset at startup (building its model). Not with `--model`. |
 | `--capture` | Start capturing at startup. |
-| `--exit-after <s>` | Exit after `s` seconds, logging one summary line: loop iterations, frames captured and processed, model, preset, capture state, last result, errors. For smoke tests. |
+| `--exit-after <s>` | Exit after `s` seconds, logging one summary line: loop iterations, frames captured and processed, model, preset, FOV radius, capture state, last result, errors. For smoke tests. |
 
 - With neither option, no model is loaded. Capture and preview work; nothing is
   detected until a model is chosen.
@@ -137,13 +141,16 @@ the Windows build uses vcpkg's imgui, so the two can differ slightly.
   the loader's message (file, entry and field). The app still starts.
 - The app is a console program: the console shows the same log as the
   window's Log panel.
+- The *Resolution* settings are kept in `force-app.json` in the current
+  folder, written when they change. A file that does not load is reported in
+  the window, and the defaults are used.
 - **Keep the app window outside the capture region.** Inside it, the preview
   captures itself: every frame differs, so `grab()` never reports a static
   screen, and the detector sees its own overlay. The app opens on a second
   monitor when there is one (capture is of the primary monitor), and shows a
   warning whenever its window overlaps the capture region. On a single monitor,
-  the default 640×640 region at the center and the window overlap: move one of
-  them.
+  the default 640×640 capture at the center (a 320 px FOV) and the window
+  overlap: move one of them.
 
 ## The window
 
@@ -160,8 +167,8 @@ controls.
 
 ### Capture
 
-**Start capture** creates a `ScreenCapture` for the region in the *Capture
-region* section. **Stop capture** destroys it (and with it the Desktop
+**Start capture** creates a `ScreenCapture` for the FOV's capture region (see
+[FOV](#fov)). **Stop capture** destroys it (and with it the Desktop
 Duplication session). The header's right end shows the state:
 
 | Header | Meaning |
@@ -207,10 +214,13 @@ Lists every preset in `presets.json` as `name  [model id]`. Choosing one:
   preset is applied in the same frame the model is swapped in, with its
   target classes resolved against the new model. Until then the old model
   and its settings stay in effect. If the build fails, neither changes.
-- A preset sets only the fields it has: `conf`, `iou` and `max_distance` set
-  the sliders, and `region` moves the capture region (through
-  `ScreenCapture::set_region()` while capturing). Fields it leaves out keep
-  their current values.
+- A preset sets only the fields it has: `conf` and `iou` set the sliders,
+  `max_distance` the FOV radius (`-1`: the largest circle on the screen).
+  Fields it leaves out keep their current values.
+- The capture always follows the FOV circle (see [FOV](#fov)), so a preset's
+  `region` cannot place it. Only the region's size counts: a preset with a
+  `region` and no `max_distance` gets the largest circle inside that region as
+  its FOV. With a `max_distance`, the region is not used. The log says which.
 - `(edited)` after the preset's name: the sliders or the classes have been
   changed since it was applied.
 
@@ -221,9 +231,9 @@ entry changed, choose it again.
 
 ### Detection
 
-`conf` and `iou` (0–1) and `max distance` (screen pixels, `auto` = −1 = half
-the frame's shorter side). They apply from the next frame, also to the frame
+`conf` and `iou` (0–1). They apply from the next frame, also to the frame
 already on screen. A preset overwrites them, and they can be changed after it.
+The max distance is now the FOV radius, in the *FOV* section.
 
 **All** (on the *classes* row), unchecked, lists the running model's classes
 with a checkbox each: only checked classes are reported. At least one stays
@@ -234,24 +244,65 @@ selection.
 **Copy as preset** puts a `presets.json` entry with the current settings on
 the clipboard: the name typed next to it (default `<model id>-custom`), the
 model, the checked classes (by name, or by id for generated names), conf, iou,
-max distance, and with **with region** the capture region. Paste it into the
+the FOV radius as `max_distance`, and with **with region** the capture region
+(the FOV's, for other programs that read presets). Paste it into the
 `"presets"` list and press **Reload**. The app does not write `presets.json`
 itself: rewriting it would lose its formatting and any keys the loader does
 not know. The entry loads back through force-2's loader
 (`app_core_test` checks this).
 
-### Capture region
+### FOV
 
-`left`, `top`, `width`, `height` in primary-monitor pixels. **Apply region**
-calls `ScreenCapture::set_region()` while capturing. A region it rejects is
-shown as an error, and the edit fields go back to the region in use. Stopped,
-**Set region** sets the region the next **Start capture** uses. **Center on
-reference** centers a region of the current size on the reference point
-and keeps it on the monitor.
+One circle around the reference point sets both what is captured and what can
+be the target:
 
-**Custom point** (on the *reference* row) sets the screen point targets are measured from.
-The default is the primary monitor's center. A warning shows when the point is
-outside the captured region.
+- The capture region is the circle's bounding box, kept on the monitor (moved
+  near an edge, clipped where larger than the monitor).
+- Only detections whose center is inside the circle can be the target: its
+  radius is the `max_distance` given to force-2's `select_target()`.
+
+The map shows the screen, the capture region and the circle. **Drag it up to
+grow the circle, down to shrink it**: the ring follows the pointer. The
+*radius* slider does the same, from 8 px to the largest circle on the screen.
+`auto` (a preset's `max_distance: -1`) is that largest circle. The app starts
+at 320 px, a 640×640 capture.
+
+While the circle is being resized, the capture region follows at most every
+quarter second, and once more when the drag ends: each `set_region()` makes
+force log a line and recreate its staging copy. A region force refuses is
+shown as an error and not retried until the circle or the desktop size changes.
+
+**Custom point** (on the *reference* row) moves the circle's center, which is
+also the point targets are measured from. The default is the primary
+monitor's center.
+
+### Resolution
+
+For a game that runs at a lower resolution than the monitor, scaled up to fill
+it ("stretched"):
+
+- **screen**: the monitor's real resolution. The default is the desktop's size
+  when the app starts, so start it outside the game, or type it in.
+- **game**: the game's resolution, from a list of common ones or typed in.
+  **Same as screen** turns stretching off.
+- **scaling**: **Stretched** fills the screen, scaling across and down
+  separately (1440x1080 on 1920x1080: 1.33× across). **Black bars** scales
+  evenly as far as it fits.
+
+While such a game runs, Windows' desktop, and so the capture, is in the
+game's pixels, but the player sees them scaled. The app measures the FOV and
+target distances in screen pixels, as the player sees them: the circle is
+round on the screen, an ellipse in the game's pixels (a 320 px circle is
+480×640 game pixels at 1.33× across). The target is chosen by scaling each
+detection's center and the reference point to screen pixels, rounded to the
+nearest pixel, before `select_target()`. The preview is drawn stretched the
+same way.
+
+The game's resolution is not detected. While capturing, a warning shows if the
+desktop's size is not the game's set here (the game is not running, or the
+setting is wrong): the circle is then not round on the screen. A game that
+stretches its own picture while the desktop stays at the screen's resolution
+needs **Same as screen**: the captured pixels are already the screen's.
 
 ### Active model
 
@@ -278,15 +329,16 @@ green. *Log* shows the last 500 log lines, from all threads.
 
 The captured frame, scaled to fit (at most 2×), with every detection (box,
 class name, confidence), the target in red with a line from the reference
-point, and the reference point with the max-distance circle. The labels above
-it give the frame size and position, the inference time, the detection count,
-and the target in both frame and screen coordinates. Before the first frame
-the panel shows a placeholder.
+point, and the reference point with the FOV circle. A stretched game's frame
+is drawn stretched, as the screen shows it. The labels above it give the
+frame size and position, the stretch, the inference time, the detection
+count, and the target in both frame and screen coordinates. Before the first
+frame the panel shows a placeholder.
 
 **Save snapshot** writes the frame as captured (no overlay) to
 `snapshots\snapshot-<date>-<time>-<n>.png` under the current folder, and next
-to it a `.json` with the time, region, model, preset, settings, reference point,
-and every detection and the target (class id and name, confidence, box, center
+to it a `.json` with the time, region, model, preset, settings, the FOV radius
+and stretch, reference point, and every detection and the target (class id and name, confidence, box, center
 in frame and screen coordinates). Useful for seeing why the model missed or
 misfired, and as material for retraining.
 
@@ -299,7 +351,8 @@ thread. Each iteration:
 
 1. Handle window messages (UI input).
 2. `DetectionSession::poll()`: if a build finished, swap it in, apply its
-   preset (and its region), and log the active-model line. A failed build sets
+   preset, and log the active-model line. The capture region follows the FOV
+   circle (a preset's region only sizes it, see [FOV](#fov)). A failed build sets
    the error and changes nothing else.
 3. `grab()`. On a new frame: upload it to the preview texture, then
    `infer(frame, {conf, iou, target classes})` and `select_target()`. The last
@@ -385,7 +438,7 @@ To use the uploaded build on a Windows machine:
 
 Checked in a Linux environment (no Windows, no GPU, no display):
 
-- `app_core_test`: **233 checks pass**, built with `-Wall -Wextra -Wpedantic`
+- `app_core_test`: **268 checks pass**, built with `-Wall -Wextra -Wpedantic`
   and no warnings, and again under ThreadSanitizer with no reports. It runs
   force-2's real `OnnxDetector` and `ModelSwitcher` (ONNX Runtime, CPU) on
   synthetic models:
@@ -397,7 +450,10 @@ Checked in a Linux environment (no Windows, no GPU, no display):
     window/region overlap test, the capture state (running, idle, interrupted,
     recovered);
   - **Copy as preset** JSON loading back through force-2's `load_presets()` and
-    applying; snapshot JSON parsed back with `cv::FileStorage`.
+    applying; snapshot JSON parsed back with `cv::FileStorage`;
+  - stretch factors (stretched and black bars), the FOV region and radius,
+    the target chosen in screen pixels (where stretching changes which
+    detection is nearest), and `force-app.json` read back, with its errors.
 - Windows cross-compile (MinGW-w64, `-Wall -Wextra -Wpedantic`): CMake
   configures the full Windows build (force, force-2, ImGui fetched, the app)
   and every object compiles with no warnings: the app's sources, force's
@@ -414,6 +470,11 @@ Checked in a Linux environment (no Windows, no GPU, no display):
   stay clear of their values, the header and preview rows line up. Like the
   rest of the window, it has not been seen on Windows yet (the smoke run's
   `fonts` annotation will say which fonts the Windows build loaded).
+- The FOV and Resolution sections, rendered the same way: no stretch, a
+  1440x1080 game stretched, a 1280x960 game with black bars, and a preset
+  whose `max_distance` sets the FOV. The map's drag, through ImGui's real
+  input path (`ui_shot --drag`): 30 px up grew the circle from 320 to 491 px,
+  25 px down shrank it to 178 px, and the capture region followed.
 
 Checked on GitHub Actions (`windows-latest`, no GPU, no one watching the
 screen), on the commit that added the features above:
@@ -437,6 +498,9 @@ Not run anywhere yet; these need a Windows PC, ideally with an NVIDIA GPU:
 - The UI as a person sees and uses it: layout, the controls, DPI scaling and
   moving between monitors, dragging the window.
 - Resizing, the preview with a real game, the overlap warning on screen.
+- Dragging the FOV map with a real mouse, and a real stretched game: whether
+  Desktop Duplication then delivers the game's resolution, as expected here,
+  and how force and the app follow the desktop's size change.
 - `set_region()` while capturing, the static-screen path, and the pacing on a
   real display (8 ms `grab()` wait + vsync).
 - Capture access loss and recovery (resolution change, UAC, full-screen apps)

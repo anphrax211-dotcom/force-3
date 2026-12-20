@@ -12,11 +12,13 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -32,7 +34,13 @@ using Clock = App::Clock;
 // changed (and during force's retry backoff), so the loop does not spin, also
 // while the window is minimized and Present() does not wait.
 constexpr unsigned kGrabTimeoutMs = 8;
-constexpr int kDefaultRegionSize = 640;
+// The FOV circle's radius at startup, in screen pixels: a 640x640 capture
+// without stretch. A preset can change it.
+constexpr int kDefaultFovRadius = 320;
+constexpr int kMinFovRadius = 8;
+// While the FOV is resized, the capture region follows at most this often:
+// each set_region() makes force log a line and recreate its staging copy.
+constexpr auto kRegionFollowInterval = std::chrono::milliseconds(250);
 // Preview images are scaled up to at most this factor to fill the panel.
 constexpr float kMaxPreviewScale = 2.0f;
 
@@ -66,6 +74,33 @@ void colored_text(const ImVec4& color, const std::string& text) {
     ImGui::PopStyleColor();
 }
 
+// Common game resolutions for stretching.
+struct GameSize {
+    int width;
+    int height;
+    const char* label;
+};
+constexpr GameSize kGameSizes[] = {
+    {1920, 1440, "1920 x 1440   4:3"}, {1440, 1080, "1440 x 1080   4:3"},
+    {1280, 1024, "1280 x 1024   5:4"}, {1280, 960, "1280 x 960   4:3"},
+    {1024, 768, "1024 x 768   4:3"},   {1728, 1080, "1728 x 1080   16:10"},
+    {1680, 1050, "1680 x 1050   16:10"}, {1600, 900, "1600 x 900   16:9"},
+    {1280, 720, "1280 x 720   16:9"},
+};
+
+int listed_game_size(cv::Size size) {
+    for (std::size_t i = 0; i < std::size(kGameSizes); ++i) {
+        if (kGameSizes[i].width == size.width && kGameSizes[i].height == size.height) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+std::string size_text(cv::Size size) {
+    return std::to_string(size.width) + " x " + std::to_string(size.height);
+}
+
 std::tm local_time(std::time_t time) {
     std::tm local{};
 #ifdef _WIN32
@@ -87,10 +122,67 @@ App::App(DetectionSession& session, LogBuffer& log, Platform& platform, float ui
       files_(std::move(files)),
       registry_error_(std::move(registry_error)) {
     const cv::Size desktop = desktop_size();
-    region_edit_ = centered_region(cv::Point(desktop.width / 2, desktop.height / 2),
-                                   cv::Size(kDefaultRegionSize, kDefaultRegionSize), desktop);
+    resolution_.screen =
+        desktop.width > 0 && desktop.height > 0 ? desktop : cv::Size(1920, 1080);
+    screen_edit_[0] = game_edit_[0] = resolution_.screen.width;
+    screen_edit_[1] = game_edit_[1] = resolution_.screen.height;
+    // No preset is applied yet: start with a fixed FOV rather than the
+    // largest one.
+    if (session_.tuning().max_distance < 0) {
+        session_.tuning().max_distance = kDefaultFovRadius;
+    }
     reference_xy_[0] = desktop.width / 2;
     reference_xy_[1] = desktop.height / 2;
+    region_edit_ = fov_capture_region();
+}
+
+void App::set_resolution(const Resolution& resolution) {
+    resolution_ = resolution;
+    screen_edit_[0] = resolution_.screen.width;
+    screen_edit_[1] = resolution_.screen.height;
+    if (is_scaled(resolution_)) {
+        game_edit_[0] = resolution_.game.width;
+        game_edit_[1] = resolution_.game.height;
+        custom_game_ = custom_game_ || listed_game_size(resolution_.game) < 0;
+    }
+    if (settings_path_.empty()) {
+        return;
+    }
+    std::ofstream out(settings_path_, std::ios::binary | std::ios::trunc);
+    out << to_json(resolution_);
+    out.close();
+    if (!out) {
+        app_error_ = "could not save the display settings to " + settings_path_;
+        spdlog::error("{}", app_error_);
+    }
+}
+
+void App::use_settings_file(std::string path) {
+    settings_path_ = std::move(path);
+    std::error_code ec;
+    if (!std::filesystem::exists(settings_path_, ec)) {
+        return;
+    }
+    try {
+        std::ifstream in(settings_path_, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+        const Resolution loaded = resolution_from_json(text);
+        const std::string path_in_use = std::move(settings_path_);
+        settings_path_.clear();  // loading is no reason to write the file
+        set_resolution(loaded);
+        settings_path_ = path_in_use;
+        spdlog::info("display settings from {}: screen {}, game {}", settings_path_,
+                     size_text(resolution_.screen),
+                     is_scaled(resolution_)
+                         ? size_text(resolution_.game) +
+                               (resolution_.scaling == Scaling::black_bars ? ", black bars"
+                                                                        : ", stretched")
+                         : std::string("as the screen"));
+    } catch (const std::exception& e) {
+        app_error_ = settings_path_ + " did not load, the defaults stay: " + e.what();
+        spdlog::error("{}", app_error_);
+    }
 }
 
 void App::update() {
@@ -98,8 +190,9 @@ void App::update() {
     // swapped in here. Its preset may bring a capture region.
     session_.poll();
     if (std::optional<ScreenRegion> region = session_.take_region_request()) {
-        apply_region(*region);
+        take_preset_region(*region);
     }
+    follow_fov();
 
     // 3. Capture and detect.
     bool new_frame = false;
@@ -123,8 +216,9 @@ void App::update() {
     // A static screen delivers no frame, but the result must still follow a
     // model swap, a preset, a slider or the classes: run the held frame again
     // then.
-    if (new_frame || !session_.is_current(result_) || reference != result_.reference) {
-        result_ = session_.process(frame_, reference);
+    if (new_frame || !session_.is_current(result_) || reference != result_.reference ||
+        stretch() != result_.stretch) {
+        result_ = session_.process(frame_, reference, stretch());
         ++frames_processed_;
     }
 }
@@ -154,7 +248,8 @@ void App::draw() {
     draw_errors();
     draw_model_controls();
     draw_tuning();
-    draw_region_controls();
+    draw_fov_controls();
+    draw_resolution_controls();
     draw_status();
     draw_log();
     ImGui::EndChild();
@@ -178,7 +273,8 @@ std::string App::summary(double seconds, std::uint64_t iterations) const {
                   static_cast<unsigned long long>(frames_processed_),
                   active ? quoted(active->entry.id).c_str() : "none",
                   session_.preset() ? session_.preset()->name.c_str() : "none");
-    std::string line = std::string(text) + "capture " + to_string(status());
+    std::string line = std::string(text) + "FOV " + std::to_string(fov_radius()) + " px; capture " +
+                       to_string(status());
     if (!result_.ran) {
         line += "; detection not run";
     } else {
@@ -227,10 +323,55 @@ ScreenRegion App::region_in_use() const {
     return capture_ ? capture_->region() : region_edit_;
 }
 
+int App::fov_radius() const {
+    const int max_distance = session_.tuning().max_distance;
+    return max_distance >= 0 ? max_distance : fov_max_radius(desktop_size(), stretch());
+}
+
+ScreenRegion App::fov_capture_region() const {
+    return fov_region(reference_screen(), fov_radius(), stretch(), desktop_size());
+}
+
+void App::follow_fov() {
+    const ScreenRegion wanted = fov_capture_region();
+    if (!capture_) {
+        region_edit_ = wanted;
+        return;
+    }
+    if (wanted == capture_->region() ||
+        (rejected_region_ && *rejected_region_ == wanted && rejected_desktop_ == desktop_size())) {
+        return;
+    }
+    const Clock::time_point now = Clock::now();
+    if (fov_editing_ && now - region_applied_at_ < kRegionFollowInterval) {
+        return;
+    }
+    region_applied_at_ = now;
+    apply_region(wanted);
+}
+
+// The capture follows the FOV circle around the reference point, so of a
+// preset's region only the size can count: it sets the radius when the
+// preset has no max_distance. With one, max_distance sets it.
+void App::take_preset_region(const ScreenRegion& region) {
+    const std::optional<Preset>& preset = session_.preset();
+    const std::string name = preset ? quoted(preset->name) : std::string("(none)");
+    if (preset && !preset->max_distance) {
+        const int radius = std::max(kMinFovRadius, fov_radius_of(region, stretch()));
+        session_.tuning().max_distance = radius;
+        spdlog::info("preset {}: region {} sets the FOV to {} px, around the reference point",
+                     name, region_text(region), radius);
+    } else {
+        spdlog::info("preset {}: region {} not used: its max_distance sets the FOV", name,
+                     region_text(region));
+    }
+}
+
 // ---- Actions -------------------------------------------------------------
 
 void App::start_capture() {
     try {
+        region_edit_ = fov_capture_region();
         capture_ = platform_.start_capture(region_edit_, kGrabTimeoutMs);
         capture_started_ = Clock::now();
         last_frame_time_.reset();
@@ -255,10 +396,13 @@ void App::apply_region(const ScreenRegion& region) {
     }
     try {
         capture_->set_region(region);
+        rejected_region_.reset();
         app_error_.clear();
     } catch (const std::exception& e) {
         app_error_ = std::string("region ") + region_text(region) + " rejected: " + e.what();
         spdlog::error("{}", app_error_);
+        rejected_region_ = region;
+        rejected_desktop_ = desktop_size();
         region_edit_ = capture_->region();
     }
 }
@@ -578,15 +722,6 @@ void App::draw_tuning() {
     ui::slider_float("##conf", &tuning.conf, 0.0f, 1.0f, "%.2f");
     ui::field("iou");
     ui::slider_float("##iou", &tuning.iou, 0.0f, 1.0f, "%.2f");
-    const cv::Size desktop = desktop_size();
-    ui::field("max distance");
-    ui::slider_int("##max_distance", &tuning.max_distance, -1,
-                   std::max(desktop.width, desktop.height),
-                   tuning.max_distance < 0 ? "auto" : "%d px");
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
-    ImGui::PushFont(nullptr, font_size::small);
-    colored_text(palette().faint, "-1 (auto): half the shorter side of the frame");
-    ImGui::PopFont();
     draw_classes();
 
     const ActiveModel* active = session_.active();
@@ -672,59 +807,34 @@ void App::draw_classes() {
     ImGui::EndChild();
 }
 
-void App::draw_region_controls() {
-    if (!ui::section("Capture region")) {
+// The FOV circle: drag its map up or down, or use the slider. The capture
+// region is the circle's bounding box around the reference point.
+void App::draw_fov_controls() {
+    if (!ui::section("FOV")) {
+        fov_editing_ = false;
         return;
     }
     const Palette& p = palette();
-    const cv::Size desktop = desktop_size();
-    ui::field("monitor");
-    ImGui::TextColored(p.soft, "%d x %d, primary", desktop.width, desktop.height);
+    draw_fov_map();  // sets fov_editing_ while the map is dragged
 
-    // Two per row: left and top, width and height.
-    if (ImGui::BeginTable("region", 4, ImGuiTableFlags_SizingFixedFit)) {
-        ImGui::TableSetupColumn("label", ImGuiTableColumnFlags_WidthFixed,
-                                ui::field_label_width() - ImGui::GetStyle().CellPadding.x * 2.0f);
-        ImGui::TableSetupColumn("value", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("label2", ImGuiTableColumnFlags_WidthFixed);
-        ImGui::TableSetupColumn("value2", ImGuiTableColumnFlags_WidthStretch);
-        const auto cell = [&](const char* label, const char* id, int* value) {
-            ImGui::TableNextColumn();
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(p.dim, "%s", label);
-            ImGui::TableNextColumn();
-            ImGui::SetNextItemWidth(-FLT_MIN);
-            ImGui::InputInt(id, value, 0, 0);
-        };
-        ImGui::TableNextRow();
-        cell("left", "##left", &region_edit_.left);
-        cell("top", "##top", &region_edit_.top);
-        ImGui::TableNextRow();
-        cell("width", "##width", &region_edit_.width);
-        cell("height", "##height", &region_edit_.height);
-        ImGui::EndTable();
+    Tuning& tuning = session_.tuning();
+    const bool automatic = tuning.max_distance < 0;
+    const int max_radius = std::max(kMinFovRadius, fov_max_radius(desktop_size(), stretch()));
+    int radius = fov_radius();
+    ui::field("radius");
+    if (ui::slider_int("##fov_radius", &radius, kMinFovRadius, max_radius,
+                       automatic ? "auto, %d px" : "%d px")) {
+        tuning.max_distance = radius;
     }
-    region_edit_.left = std::max(0, region_edit_.left);
-    region_edit_.top = std::max(0, region_edit_.top);
-    region_edit_.width = std::max(1, region_edit_.width);
-    region_edit_.height = std::max(1, region_edit_.height);
+    fov_editing_ = fov_editing_ || ImGui::IsItemActive();
 
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
-    if (ImGui::Button(capture_ ? "Apply region" : "Set region")) {
-        apply_region(region_edit_);
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Center on reference")) {
-        apply_region(centered_region(reference_screen(),
-                                     cv::Size(region_edit_.width, region_edit_.height), desktop));
-    }
-    if (capture_) {
-        const ScreenRegion active = capture_->region();
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
-        ImGui::TextColored(active == region_edit_ ? p.faint : p.warning, "Capturing %s%s",
-                           region_text(active).c_str(),
-                           active == region_edit_ ? "" : " (edits not applied)");
-    }
+    ImGui::PushFont(nullptr, font_size::small);
+    colored_text(p.faint, std::string(capture_ ? "Capturing " : "Captures ") +
+                              region_text(region_in_use()) +
+                              (stretch().identity() ? "" : " game pixels") +
+                              ". Only detections inside the circle can be the target.");
+    ImGui::PopFont();
 
     ImGui::Spacing();
     ui::field("reference");
@@ -736,8 +846,8 @@ void App::draw_region_controls() {
     const cv::Point reference = reference_screen();
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
     ImGui::PushFont(nullptr, font_size::small);
-    colored_text(p.faint, "Targets are measured from screen (" + std::to_string(reference.x) +
-                              ", " + std::to_string(reference.y) + ")" +
+    colored_text(p.faint, "The circle is centered on (" + std::to_string(reference.x) + ", " +
+                              std::to_string(reference.y) + ")" +
                               (custom_reference_ ? "" : ", the monitor's center"));
     ImGui::PopFont();
     if (!frame_.empty()) {
@@ -746,6 +856,224 @@ void App::draw_region_controls() {
             ui::callout("reference", ui::Callout::warning,
                         "The reference point is outside the captured region.");
         }
+    }
+}
+
+// The screen as the player sees it, the capture region and the FOV circle
+// on it. Dragging it up grows the circle, down shrinks it: the ring follows
+// the pointer.
+void App::draw_fov_map() {
+    const Palette& p = palette();
+    const cv::Size desktop = desktop_size();
+    const Stretch stretch = this->stretch();
+    const cv::Size picture = to_screen_size(desktop, stretch);
+    // With black bars, the picture sits inside the screen.
+    const bool bars = is_scaled(resolution_) && resolution_.scaling == Scaling::black_bars;
+    const cv::Size screen(bars ? std::max(resolution_.screen.width, picture.width) : picture.width,
+                          bars ? std::max(resolution_.screen.height, picture.height)
+                               : picture.height);
+    fov_editing_ = false;
+    if (screen.width <= 0 || screen.height <= 0) {
+        return;
+    }
+    const float available = ImGui::GetContentRegionAvail().x;
+    const float k = std::min(available / static_cast<float>(screen.width),
+                             190.0f * ui_scale_ / static_cast<float>(screen.height));
+    const ImVec2 size(static_cast<float>(screen.width) * k, static_cast<float>(screen.height) * k);
+    const ImVec2 cursor = ImGui::GetCursorScreenPos();
+    const ImVec2 min(cursor.x + (available - size.x) * 0.5f, cursor.y);
+    const ImVec2 max(min.x + size.x, min.y + size.y);
+
+    ImGui::SetCursorScreenPos(min);
+    ImGui::InvisibleButton("##fov_map", size);
+    const bool hovered = ImGui::IsItemHovered();
+    const bool active = ImGui::IsItemActive();
+    if (ImGui::IsItemActivated()) {
+        fov_drag_start_ = fov_radius();
+        fov_dragged_ = 0.0f;
+    }
+    const float delta = ImGui::GetIO().MouseDelta.y;
+    if (active && delta != 0.0f) {
+        fov_dragged_ -= delta / k;
+        const int max_radius = std::max(kMinFovRadius, fov_max_radius(desktop, stretch));
+        session_.tuning().max_distance = std::clamp(
+            static_cast<int>(std::lround(static_cast<float>(fov_drag_start_) + fov_dragged_)),
+            kMinFovRadius, max_radius);
+    }
+    if (hovered || active) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+    }
+    fov_editing_ = active;
+
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    const float rounding = ImGui::GetStyle().FrameRounding;
+    draw->AddRectFilled(min, max, IM_COL32(3, 3, 3, 255), rounding);
+    const ImVec2 picture_min(
+        min.x + static_cast<float>(screen.width - picture.width) * 0.5f * k,
+        min.y + static_cast<float>(screen.height - picture.height) * 0.5f * k);
+    const ImVec2 picture_max(picture_min.x + static_cast<float>(picture.width) * k,
+                             picture_min.y + static_cast<float>(picture.height) * k);
+    draw->AddRectFilled(picture_min, picture_max, p.raised, bars ? 0.0f : rounding);
+    // Thirds, faintly, so the map reads as a screen.
+    const ImU32 grid = IM_COL32(255, 255, 255, 9);
+    for (int i = 1; i < 3; ++i) {
+        const float x = picture_min.x + (picture_max.x - picture_min.x) * static_cast<float>(i) / 3.0f;
+        const float y = picture_min.y + (picture_max.y - picture_min.y) * static_cast<float>(i) / 3.0f;
+        draw->AddLine(ImVec2(x, picture_min.y), ImVec2(x, picture_max.y), grid);
+        draw->AddLine(ImVec2(picture_min.x, y), ImVec2(picture_max.x, y), grid);
+    }
+
+    const auto to_map = [&](double x, double y) {
+        return ImVec2(picture_min.x + static_cast<float>(x * stretch.x) * k,
+                      picture_min.y + static_cast<float>(y * stretch.y) * k);
+    };
+    draw->PushClipRect(min, max, true);
+    const ScreenRegion region = fov_capture_region();
+    const ImVec2 region_min = to_map(region.left, region.top);
+    const ImVec2 region_max = to_map(region.left + region.width, region.top + region.height);
+    draw->AddRectFilled(region_min, region_max, IM_COL32(255, 255, 255, 6), 3.0f * ui_scale_);
+    draw->AddRect(region_min, region_max, IM_COL32(255, 255, 255, 46), 3.0f * ui_scale_);
+
+    const cv::Point reference = reference_screen();
+    const ImVec2 center = to_map(reference.x, reference.y);
+    const float radius = static_cast<float>(fov_radius()) * k;
+    draw->AddCircleFilled(center, radius, IM_COL32(255, 255, 255, 14));
+    if (hovered || active) {
+        draw->AddCircle(center, radius + 2.5f * ui_scale_, IM_COL32(197, 197, 197, 50), 0,
+                        3.0f * ui_scale_);
+    }
+    draw->AddCircle(center, radius, ImGui::GetColorU32(p.detection), 0, 1.5f * ui_scale_);
+    draw->AddCircleFilled(center, 2.5f * ui_scale_, p.target);
+    draw->PopClipRect();
+    draw->AddRect(min, max, hovered || active ? IM_COL32(64, 64, 64, 255) : p.border_strong,
+                  rounding);
+
+    // The radius, and how to change it.
+    const float pad = 9.0f * ui_scale_;
+    char text[32];
+    std::snprintf(text, sizeof(text), "%d px", fov_radius());
+    ImGui::PushFont(fonts().strong, 13.0f);
+    draw->AddText(ImVec2(min.x + pad, min.y + pad * 0.8f), ImGui::GetColorU32(p.text), text);
+    ImGui::PopFont();
+    ImGui::PushFont(nullptr, font_size::small);
+    const char* hint = "drag up or down";
+    const ImVec2 hint_size = ImGui::CalcTextSize(hint);
+    draw->AddText(ImVec2(max.x - pad - hint_size.x, max.y - pad * 0.8f - hint_size.y),
+                  ImGui::GetColorU32(hovered || active ? p.soft : p.faint), hint);
+    ImGui::PopFont();
+}
+
+// The screen's real resolution and the game's, for a stretched game.
+void App::draw_resolution_controls() {
+    if (!ui::section("Resolution")) {
+        return;
+    }
+    const Palette& p = palette();
+    Resolution next = resolution_;
+
+    // Width x height on one row, taken when the field is left.
+    const auto size_row = [&](const char* label, const char* id, int* edit, cv::Size& target) {
+        ui::field(label);
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float width = std::max(
+            1.0f, (ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize("x").x -
+                   style.ItemSpacing.x * 2.0f) * 0.5f);
+        ImGui::PushID(id);
+        ImGui::SetNextItemWidth(width);
+        ImGui::InputInt("##width", &edit[0], 0, 0);
+        bool done = ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::SameLine();
+        ImGui::TextColored(p.dim, "x");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(width);
+        ImGui::InputInt("##height", &edit[1], 0, 0);
+        done = ImGui::IsItemDeactivatedAfterEdit() || done;
+        ImGui::PopID();
+        if (done) {
+            edit[0] = std::clamp(edit[0], 1, 16384);
+            edit[1] = std::clamp(edit[1], 1, 16384);
+            target = cv::Size(edit[0], edit[1]);
+        }
+    };
+
+    size_row("screen", "screen", screen_edit_, next.screen);
+
+    ui::field("game");
+    const bool scaled = is_scaled(resolution_);
+    const int listed = scaled ? listed_game_size(resolution_.game) : -1;
+    std::string current = "Same as screen";
+    if (custom_game_ || (scaled && listed < 0)) {
+        current = "Custom, " + size_text(scaled ? resolution_.game : resolution_.screen);
+    } else if (listed >= 0) {
+        current = kGameSizes[listed].label;
+    }
+    if (ImGui::BeginCombo("##game", current.c_str())) {
+        if (ImGui::Selectable("Same as screen", !scaled && !custom_game_)) {
+            next.game = cv::Size();
+            custom_game_ = false;
+        }
+        for (int i = 0; i < static_cast<int>(std::size(kGameSizes)); ++i) {
+            if (ImGui::Selectable(kGameSizes[i].label, !custom_game_ && listed == i)) {
+                next.game = cv::Size(kGameSizes[i].width, kGameSizes[i].height);
+                custom_game_ = false;
+            }
+        }
+        if (ImGui::Selectable("Custom...", custom_game_)) {
+            custom_game_ = true;
+            const cv::Size from = scaled ? resolution_.game : resolution_.screen;
+            game_edit_[0] = from.width;
+            game_edit_[1] = from.height;
+        }
+        ImGui::EndCombo();
+    }
+    if (custom_game_) {
+        size_row("", "game", game_edit_, next.game);
+    }
+
+    if (is_scaled(next)) {
+        ui::field("scaling");
+        static const char* const kScalings[] = {"Stretched", "Black bars"};
+        int scaling = next.scaling == Scaling::black_bars ? 1 : 0;
+        if (ui::segmented("scaling", kScalings, 2, &scaling)) {
+            next.scaling = scaling == 1 ? Scaling::black_bars : Scaling::stretched;
+        }
+    }
+
+    const Stretch shown = stretch_of(next);
+    std::string info;
+    if (!is_scaled(next)) {
+        info = "The game runs at the screen's resolution: nothing is stretched.";
+    } else {
+        const int radius = fov_radius();
+        char text[200];
+        std::snprintf(text, sizeof(text),
+                      "%s The %d px FOV circle is %ld x %ld game pixels.",
+                      next.scaling == Scaling::black_bars
+                          ? "Scaled evenly, with bars:"
+                          : "Stretched to fill the screen:",
+                      radius, std::lround(2.0 * radius / shown.x),
+                      std::lround(2.0 * radius / shown.y));
+        char factors[64];
+        std::snprintf(factors, sizeof(factors), " %.2fx across, %.2fx down.", shown.x, shown.y);
+        info = text;
+        info.insert(info.find(':') + 1, factors);
+    }
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
+    ImGui::PushFont(nullptr, font_size::small);
+    colored_text(p.faint, info);
+    ImGui::PopFont();
+
+    const cv::Size desktop = desktop_size();
+    if (capture_ && is_scaled(resolution_) && desktop != resolution_.game) {
+        const std::string text = "The desktop is " + size_text(desktop) + " now, not the game's " +
+                                 size_text(resolution_.game) +
+                                 ", so the circle is not round on the screen. Start the game, "
+                                 "or change the game resolution.";
+        ui::callout("resolution", ui::Callout::warning, text.c_str());
+    }
+
+    if (next != resolution_) {
+        set_resolution(next);
     }
 }
 
@@ -892,6 +1220,18 @@ void App::draw_preview() {
                   region.top);
     ui::pill(text, ui::Pill::neutral);
     const float gap = 8.0f * ui_scale_;
+    if (!stretch().identity()) {
+        next_pill(gap);
+        const Stretch shown = stretch();
+        if (shown.x == shown.y) {
+            std::snprintf(text, sizeof(text), "scaled %.2fx", shown.x);
+        } else if (shown.y == 1.0) {
+            std::snprintf(text, sizeof(text), "stretched %.2fx across", shown.x);
+        } else {
+            std::snprintf(text, sizeof(text), "stretched %.2fx, %.2fx", shown.x, shown.y);
+        }
+        ui::pill(text, ui::Pill::neutral);
+    }
     next_pill(gap);
     if (!result_.ran) {
         ui::pill(session_.active() ? "not run" : "no model", ui::Pill::warning);
@@ -926,9 +1266,13 @@ void App::draw_preview() {
     }
     ImGui::SetCursorPosY(row_top + row_height + ImGui::GetStyle().ItemSpacing.y * 2.0f);
 
+    // Shown as the screen shows it: a stretched game's frame is stretched
+    // here too, so the FOV circle is round.
+    const Stretch stretch = result_.ran ? result_.stretch : this->stretch();
     const ImVec2 available = ImGui::GetContentRegionAvail();
-    const PreviewLayout layout =
-        fit_preview(frame_.size(), cv::Size2f(available.x, available.y), kMaxPreviewScale);
+    const PreviewLayout layout = fit_preview(to_screen_size(frame_.size(), stretch),
+                                             cv::Size2f(available.x, available.y),
+                                             kMaxPreviewScale);
     if (layout.scale <= 0.0f) {
         return;
     }
@@ -943,8 +1287,10 @@ void App::draw_preview() {
                           IM_COL32_WHITE, rounding);
 
     // Overlays, in frame coordinates scaled onto the image.
+    const float scale_x = layout.scale * static_cast<float>(stretch.x);
+    const float scale_y = layout.scale * static_cast<float>(stretch.y);
     const auto map = [&](cv::Point2f point) {
-        return ImVec2(top_left.x + point.x * layout.scale, top_left.y + point.y * layout.scale);
+        return ImVec2(top_left.x + point.x * scale_x, top_left.y + point.y * scale_y);
     };
     draw->PushClipRect(top_left, bottom_right, true);
 

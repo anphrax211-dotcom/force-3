@@ -317,6 +317,8 @@ int main(int argc, char** argv) {
                     RegistryFiles{options.models_path, options.presets_path,
                                   options.presets_given},
                     registry_error);
+            // The screen and game resolutions, kept between runs.
+            app.use_settings_file("force-app.json");
             if (options.start_capture) {
                 app.start_capture();
             }

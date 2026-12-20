@@ -58,6 +58,11 @@ struct Options {
     float scale = 1.0f;
     bool capture = false;
     double seconds = 1.5;  // to run after the model is loaded
+    cv::Size game;         // a stretched game's resolution; empty: none
+    bool bars = false;     // black bars rather than stretched
+    int fov = -2;          // FOV radius; -2: the app's default
+    // A mouse drag once the model is loaded: press at (x, y), move dy, release.
+    std::optional<cv::Point3i> drag;
 };
 
 void usage() {
@@ -71,6 +76,12 @@ void usage() {
         "  --size <w>x<h>      window size at scale 1 (default 1400x860)\n"
         "  --scale <s>         UI scale, as for a DPI of 96*s (default 1)\n"
         "  --seconds <s>       run this long after the model loads (default 1.5)\n"
+        "  --game <w>x<h>      a game at this resolution, stretched to the screen: the\n"
+        "                      stand-in screen is scaled to it, as the desktop is in game\n"
+        "  --bars              with --game: black bars rather than stretched\n"
+        "  --fov <px>          FOV radius in screen pixels (-1: the largest)\n"
+        "  --drag <x>,<y>,<dy> once loaded, press the mouse at window point (x, y) (scale\n"
+        "                      1), move it dy down (negative: up) over 10 frames, release\n"
         "  --fonts <dir>       Inter and Anton (default: the source tree's assets/fonts)\n"
         "  --out <png>         output (default ui_shot.png)\n");
 }
@@ -84,6 +95,10 @@ bool parse(int argc, char** argv, Options& options) {
         }
         if (arg == "--capture") {
             options.capture = true;
+            continue;
+        }
+        if (arg == "--bars") {
+            options.bars = true;
             continue;
         }
         if (i + 1 >= argc) {
@@ -116,6 +131,23 @@ bool parse(int argc, char** argv, Options& options) {
             }
         } else if (arg == "--seconds") {
             options.seconds = std::strtod(value.c_str(), nullptr);
+        } else if (arg == "--game") {
+            if (std::sscanf(value.c_str(), "%dx%d", &options.game.width, &options.game.height) !=
+                    2 ||
+                options.game.width <= 0 || options.game.height <= 0) {
+                return false;
+            }
+        } else if (arg == "--drag") {
+            cv::Point3i drag;
+            if (std::sscanf(value.c_str(), "%d,%d,%d", &drag.x, &drag.y, &drag.z) != 3) {
+                return false;
+            }
+            options.drag = drag;
+        } else if (arg == "--fov") {
+            options.fov = std::atoi(value.c_str());
+            if (options.fov < -1) {
+                return false;
+            }
         } else {
             return false;
         }
@@ -314,6 +346,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "error: cannot read %s\n", options.image.c_str());
         return 1;
     }
+    // In a stretched game the desktop, so the capture, is the game's size.
+    Resolution resolution;
+    if (options.game.width > 0) {
+        resolution = Resolution{screen.size(), options.game,
+                                options.bars ? Scaling::black_bars : Scaling::stretched};
+        cv::resize(screen, screen, options.game, 0.0, 0.0, cv::INTER_AREA);
+    }
 
     GlWindow gl;
     if (!gl.create(width, height)) {
@@ -340,6 +379,12 @@ int main(int argc, char** argv) {
         }
         App app(session, *log, platform, options.scale,
                 RegistryFiles{options.models, options.presets, true}, registry_error);
+        if (options.game.width > 0) {
+            app.set_resolution(resolution);
+        }
+        if (options.fov != -2) {
+            session.tuning().max_distance = options.fov;
+        }
         if (options.capture) {
             app.start_capture();
         }
@@ -348,6 +393,7 @@ int main(int argc, char** argv) {
         bool painted = !options.image.empty();
         const Clock::time_point started = Clock::now();
         std::optional<Clock::time_point> loaded;
+        int drag_frame = 0;
         cv::Mat pixels(height, width, CV_8UC4);
         for (;;) {
             const Clock::time_point now = Clock::now();
@@ -374,6 +420,24 @@ int main(int argc, char** argv) {
                 painted = true;
             }
 
+            // The drag: one input event a frame, as a person's would arrive.
+            if (loaded && options.drag && drag_frame <= 12) {
+                const float x = static_cast<float>(options.drag->x) * options.scale;
+                const float y = static_cast<float>(options.drag->y) * options.scale;
+                const float dy = static_cast<float>(options.drag->z) * options.scale;
+                if (drag_frame == 0) {
+                    io.AddMousePosEvent(x, y);
+                } else if (drag_frame == 1) {
+                    io.AddMouseButtonEvent(0, true);
+                } else if (drag_frame <= 11) {
+                    io.AddMousePosEvent(x, y + dy * static_cast<float>(drag_frame - 1) / 10.0f);
+                } else {
+                    io.AddMouseButtonEvent(0, false);
+                    loaded = now;  // the picture is taken this long after the drag
+                }
+                ++drag_frame;
+            }
+
             io.DeltaTime = 1.0f / 60.0f;
             app.update();
             ImGui_ImplOpenGL3_NewFrame();
@@ -387,8 +451,9 @@ int main(int argc, char** argv) {
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
             glFinish();
 
-            if (loaded && std::chrono::duration<double>(Clock::now() - *loaded).count() >=
-                              options.seconds) {
+            if (loaded && (!options.drag || drag_frame > 12) &&
+                std::chrono::duration<double>(Clock::now() - *loaded).count() >=
+                    options.seconds) {
                 glReadBuffer(GL_BACK);
                 glPixelStorei(GL_PACK_ALIGNMENT, 1);
                 glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data);

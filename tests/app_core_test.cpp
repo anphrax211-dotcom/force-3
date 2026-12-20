@@ -22,7 +22,9 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -124,6 +126,91 @@ void test_geometry() {
     CHECK(!overlaps(capture, ScreenRegion{220, 1280, 640, 400}));  // just right
     CHECK(!overlaps(capture, ScreenRegion{0, -1500, 1000, 1400}));  // another monitor
     CHECK(!overlaps(capture, ScreenRegion{300, 700, 0, 0}));      // empty
+}
+
+void test_stretch() {
+    std::printf("stretch and FOV\n");
+    const Resolution native{{1920, 1080}, {}, Scaling::stretched};
+    const Resolution same{{1920, 1080}, {1920, 1080}, Scaling::stretched};
+    const Resolution wide{{1920, 1080}, {1440, 1080}, Scaling::stretched};
+    const Resolution bars{{1920, 1080}, {1280, 960}, Scaling::black_bars};
+    CHECK(!is_scaled(native) && stretch_of(native).identity());
+    CHECK(!is_scaled(same) && stretch_of(same).identity());
+    CHECK(is_scaled(wide));
+    const Stretch s43 = stretch_of(wide);
+    CHECK(std::fabs(s43.x - 4.0 / 3.0) < 1e-12 && s43.y == 1.0);
+    // 1280x960 on 1920x1080: 1.5 across, 1.125 down; bars keep the smaller.
+    const Stretch even = stretch_of(bars);
+    CHECK(even.x == 1.125 && even.y == 1.125);
+    CHECK(stretch_of(Resolution{{1920, 1080}, {1280, 960}, Scaling::stretched}) ==
+          (Stretch{1.5, 1.125}));
+
+    CHECK(to_screen_size({1440, 1080}, s43) == cv::Size(1920, 1080));
+    CHECK(fov_max_radius({1440, 1080}, s43) == 540);
+    CHECK(fov_max_radius({1920, 1080}, Stretch{}) == 540);
+    // A 300 px circle on the stretched screen is 450 x 600 game pixels.
+    const ScreenRegion stretched = fov_region({720, 540}, 300, s43, {1440, 1080});
+    CHECK((stretched == ScreenRegion{240, 495, 450, 600}));
+    CHECK(fov_radius_of(stretched, s43) == 300);
+    // Unscaled: the old default, 640x640 at the center of 1920x1080.
+    CHECK((fov_region({960, 540}, 320, Stretch{}, {1920, 1080}) ==
+           ScreenRegion{220, 640, 640, 640}));
+    CHECK((fov_region({960, 540}, 0, Stretch{}, {1920, 1080}) == ScreenRegion{540, 960, 1, 1}));
+    CHECK((fov_region({960, 540}, 2000, Stretch{}, {1920, 1080}) ==
+           ScreenRegion{0, 0, 1920, 1080}));
+    // Near an edge the region moves to stay on the monitor.
+    CHECK((fov_region({100, 540}, 320, Stretch{}, {1920, 1080}) ==
+           ScreenRegion{220, 0, 640, 640}));
+    CHECK(fov_radius_of(ScreenRegion{0, 0, 640, 480}, Stretch{}) == 240);
+
+    // The target in screen pixels: A is 90 game px across (120 on the
+    // stretched screen), B 110 down (110 either way).
+    const cv::Point reference(200, 200);
+    const std::vector<Detection> detections = {
+        {0, 0.9f, cv::Rect(280, 190, 20, 20), cv::Point(290, 200)},
+        {1, 0.8f, cv::Rect(190, 300, 20, 20), cv::Point(200, 310)},
+    };
+    const auto pick = [&](int max_distance, Stretch stretch) {
+        const std::optional<Detection> target =
+            select_target_on_screen(detections, reference, max_distance, stretch);
+        return target ? target->class_id : -1;
+    };
+    CHECK(pick(200, Stretch{}) == 0);
+    CHECK(pick(200, s43) == 1);
+    CHECK(pick(115, s43) == 1);
+    CHECK(pick(100, s43) == -1);
+    CHECK(pick(100, Stretch{}) == 0);
+    CHECK(pick(-1, s43) == -1);
+    // The detection returned is the unscaled one.
+    const std::optional<Detection> target = select_target_on_screen(detections, reference, 200, s43);
+    CHECK(target && target->center == cv::Point(200, 310) && target->bbox.x == 190);
+    // Equally near: the earlier one, as select_target() decides.
+    const std::vector<Detection> tie = {
+        {0, 0.9f, cv::Rect(), cv::Point(230, 200)},
+        {1, 0.8f, cv::Rect(), cv::Point(170, 200)},
+    };
+    const std::optional<Detection> first = select_target_on_screen(tie, reference, 100, s43);
+    CHECK(first && first->class_id == 0);
+
+    // Resolution settings JSON: written, read back, and errors named.
+    for (const Resolution& resolution : {native, wide, bars}) {
+        CHECK(resolution_from_json(to_json(resolution)) == resolution);
+    }
+    CHECK(!contains(to_json(native), "game"));
+    const auto error_of = [](const std::string& text) {
+        try {
+            resolution_from_json(text);
+        } catch (const std::runtime_error& e) {
+            return std::string(e.what());
+        }
+        return std::string("no error");
+    };
+    CHECK(contains(error_of("{ \"screen\": [0, 1080] }"), "\"screen\""));
+    CHECK(contains(error_of("{ \"game\": [1440, 1080] }"), "\"screen\""));
+    CHECK(contains(error_of("{ \"screen\": [1920, 1080], \"game\": [1440] }"), "\"game\""));
+    CHECK(contains(error_of("{ \"screen\": [1920, 1080], \"scaling\": \"fit\" }"),
+                   "\"scaling\""));
+    CHECK(error_of("not json") != "no error");
 }
 
 void test_capture_status() {
@@ -508,6 +595,8 @@ void test_json_export(const std::filesystem::path& data, LogBuffer& log) {
         CHECK(static_cast<std::string>(file["preset"]) == "a-custom");
         CHECK(static_cast<int>(file["region"]["left"]) == 300);
         CHECK(static_cast<int>(file["radius"]) == 120);
+        CHECK(static_cast<double>(file["stretch"]["x"]) == 1.0 &&
+              static_cast<double>(file["stretch"]["y"]) == 1.0);
         const cv::FileNode detections = file["detections"];
         CHECK(detections.isSeq() && detections.size() == 2);
         if (detections.size() == 2) {
@@ -523,6 +612,14 @@ void test_json_export(const std::filesystem::path& data, LogBuffer& log) {
         std::printf("  cv::FileStorage: %s\n", e.what());
         CHECK(false);
     }
+    // A stretched frame: the automatic radius is half the shorter side of
+    // the frame as the screen shows it, here 640x240.
+    const int max_distance = session.tuning().max_distance;
+    session.tuning().max_distance = -1;
+    const FrameResult squeezed = session.process(test_frame(), {320, 240}, Stretch{1.0, 0.5});
+    CHECK(squeezed.ran && squeezed.max_distance == 120 && squeezed.stretch == (Stretch{1.0, 0.5}));
+    session.tuning().max_distance = max_distance;
+
     // No model, no target: those keys are left out rather than null.
     FrameResult empty;
     SnapshotInfo bare;
@@ -543,6 +640,7 @@ int main(int argc, char** argv) {
 
     try {
         test_geometry();
+        test_stretch();
         test_log_buffer();
         test_capture_status();
         test_session(argv[1], *log);

@@ -37,6 +37,10 @@ bool section(const char* title);
 void field(const char* label);
 float field_label_width();
 
+// Options side by side in one frame, one chosen: a segmented control as
+// wide as the next item. Returns true when `index` changed.
+bool segmented(const char* id, const char* const* labels, int count, int* index);
+
 enum class Pill {
     neutral,  // .pill.off: dim text, strong border
     on,       // .pill.on: text on a faint silver fill

@@ -50,3 +50,11 @@ struct SnapshotInfo {
 // The snapshot's JSON file: the settings, then every detection and the
 // target in frame coordinates (with screen coordinates for the centers).
 std::string snapshot_json(const SnapshotInfo& info, const FrameResult& result);
+
+// The app's display settings (force-app.json), e.g.
+//   { "screen": [1920, 1080], "game": [1440, 1080], "scaling": "stretched" }
+// "game" is left out when the game runs at the screen's resolution.
+std::string to_json(const Resolution& resolution);
+// Reads what to_json(Resolution) writes. Throws std::runtime_error, naming the
+// field, for malformed JSON, a size outside 1..16384, or an unknown scaling.
+Resolution resolution_from_json(const std::string& text);
