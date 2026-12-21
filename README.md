@@ -611,6 +611,20 @@ condensed panel, and the fixes above):
   FOV, and the capture followed it. Nothing in this run says how the app
   looks or behaves with input.
 
+On `f78cb0b` (the Device switch, built against the DirectML build of ONNX
+Runtime 1.24.4), the run took 2 minutes 22 seconds with the vcpkg cache:
+
+- MSVC build with **no compiler warning lines**; `app_core_test` passes.
+  `DirectML.dll` and the ONNX Runtime DLLs were copied next to the
+  executable and packaged.
+- Smoke run with `--device gpu`: the app found DirectML in the build, tried
+  it, and ONNX Runtime refused the runner (`No devices detected that match
+  the filter criteria`: the runner has no GPU). The model loaded on the CPU
+  and the run went on: `472 loop iterations, 340 frames captured, 340
+  processed`, exit 0. This checks the fallback, not DirectML on a GPU.
+- Smoke run with `--device cpu`: loaded on the CPU, `485 loop iterations, 285
+  frames captured, 285 processed`, exit 0.
+
 Not run anywhere yet; these need a Windows PC with a DirectX 12 GPU:
 
 - The UI as a person sees and uses it: layout, the controls, DPI scaling and
