@@ -58,3 +58,16 @@ std::string to_json(const Resolution& resolution);
 // Reads what to_json(Resolution) writes. Throws std::runtime_error, naming the
 // field, for malformed JSON, a size outside 1..16384, or an unknown scaling.
 Resolution resolution_from_json(const std::string& text);
+
+// Everything force-app.json holds: the display settings and, once chosen in
+// the app, where models run, e.g.
+//   { "screen": [1920, 1080], "scaling": "stretched", "device": "gpu" }
+struct AppSettings {
+    Resolution resolution;
+    std::string device;  // "cpu", "gpu", or empty: not chosen yet
+};
+// to_json(Resolution) plus "device" when it is set.
+std::string to_json(const AppSettings& settings);
+// Reads what to_json(AppSettings) writes, and files without "device". Throws
+// as resolution_from_json() does, and for a device other than "cpu" or "gpu".
+AppSettings settings_from_json(const std::string& text);

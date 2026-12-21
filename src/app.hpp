@@ -47,10 +47,21 @@ public:
     // them to the settings file, if one is in use.
     const Resolution& resolution() const { return resolution_; }
     void set_resolution(const Resolution& resolution);
-    // Loads the display settings from `path` if it exists (a file that does
-    // not load is reported in the window, and the defaults stay), and saves
-    // them there from now on.
+    // Loads the settings from `path` if it exists (a file that does not load
+    // is reported in the window, and the defaults stay), and saves them there
+    // from now on.
     void use_settings_file(std::string path);
+
+    // Where models run: "cpu" or "gpu" (DirectML, or CUDA in a CUDA build of
+    // ONNX Runtime). Every model is built on it, in place of models.json's
+    // device; changing it rebuilds the running model (see
+    // DetectionSession::set_device()). "gpu" in a build with no GPU provider
+    // runs on the CPU. The default is "gpu" when the build has one. With
+    // `save`, the choice goes to the settings file.
+    void set_device_choice(const std::string& choice, bool save = true);
+    const std::string& device_choice() const { return device_choice_; }
+    // The GPU device this ONNX Runtime build offers: "dml", "cuda", or empty.
+    const std::string& gpu_device() const { return gpu_device_; }
 
     // One line for --exit-after: what ran, for a smoke test's log.
     std::string summary(double seconds, std::uint64_t iterations) const;
@@ -108,8 +119,13 @@ private:
     Clock::time_point capture_started_{};
     ScreenRegion region_edit_;  // the region the next start uses
 
+    void save_settings();
+
     Resolution resolution_;
-    std::string settings_path_;  // empty: the display settings are not saved
+    std::string settings_path_;  // empty: the settings are not saved
+    std::string gpu_device_;
+    std::string device_choice_;   // in effect: "cpu" or "gpu"
+    std::string device_setting_;  // in the settings file: empty until chosen
     int screen_edit_[2] = {0, 0};
     int game_edit_[2] = {0, 0};
     bool custom_game_ = false;  // the game size is typed in

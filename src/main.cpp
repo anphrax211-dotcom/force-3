@@ -79,6 +79,7 @@ struct Options {
     bool presets_given = false;  // the default file may be absent
     std::string model_id;        // selected at startup
     std::string preset_name;     // selected at startup
+    std::string device;          // "cpu" or "gpu" for this run; empty: the saved choice
     bool start_capture = false;  // start capturing at startup
     double exit_after_s = 0.0;   // > 0: exit after this long (smoke tests)
 };
@@ -93,6 +94,8 @@ void print_usage(const char* program) {
         "  --presets <file>   presets (default presets.json, if it exists)\n"
         "  --model <id>       load this model at startup\n"
         "  --preset <name>    apply this preset (and load its model) at startup\n"
+        "  --device <name>    run models on cpu or gpu for this run (default: the choice\n"
+        "                     saved in force-app.json, else gpu if this build has one)\n"
         "  --capture          start capturing at startup\n"
         "  --exit-after <s>   exit after this many seconds, printing a summary line\n",
         program);
@@ -109,7 +112,7 @@ ParseResult parse_args(int argc, char** argv, Options& options) {
             continue;
         }
         if (arg != "--models" && arg != "--presets" && arg != "--model" && arg != "--preset" &&
-            arg != "--exit-after") {
+            arg != "--device" && arg != "--exit-after") {
             std::fprintf(stderr, "error: unknown option %s\n", arg.c_str());
             return ParseResult::error;
         }
@@ -127,6 +130,12 @@ ParseResult parse_args(int argc, char** argv, Options& options) {
             options.model_id = value;
         } else if (arg == "--preset") {
             options.preset_name = value;
+        } else if (arg == "--device") {
+            if (value != "cpu" && value != "gpu") {
+                std::fprintf(stderr, "error: --device is cpu or gpu\n");
+                return ParseResult::error;
+            }
+            options.device = value;
         } else {  // --exit-after
             char* end = nullptr;
             const double seconds = std::strtod(value.c_str(), &end);
@@ -307,18 +316,22 @@ int main(int argc, char** argv) {
             // joins ModelSwitcher's worker, the platform releases the
             // preview texture.
             DetectionSession session(std::move(models), std::move(presets));
-            if (!options.preset_name.empty()) {
-                session.select_preset(options.preset_name);
-            } else if (!options.model_id.empty()) {
-                session.select_model(options.model_id);
-            }
             Win32Platform platform(graphics.device.Get(), graphics.context.Get(), hwnd);
             App app(session, *log, platform, ui_scale,
                     RegistryFiles{options.models_path, options.presets_path,
                                   options.presets_given},
                     registry_error);
-            // The screen and game resolutions, kept between runs.
+            // The resolutions and the device, kept between runs. Before the
+            // first selection, so the first model is built on that device.
             app.use_settings_file("force-app.json");
+            if (!options.device.empty()) {
+                app.set_device_choice(options.device, false);
+            }
+            if (!options.preset_name.empty()) {
+                session.select_preset(options.preset_name);
+            } else if (!options.model_id.empty()) {
+                session.select_model(options.model_id);
+            }
             if (options.start_capture) {
                 app.start_capture();
             }

@@ -233,3 +233,31 @@ Resolution resolution_from_json(const std::string& text) {
         throw std::runtime_error(std::string("not valid JSON: ") + e.what());
     }
 }
+
+std::string to_json(const AppSettings& settings) {
+    std::string out = to_json(settings.resolution);
+    if (!settings.device.empty()) {
+        // Before the closing " }\n".
+        out.insert(out.size() - 3, ", \"device\": \"" + settings.device + "\"");
+    }
+    return out;
+}
+
+AppSettings settings_from_json(const std::string& text) {
+    AppSettings settings;
+    settings.resolution = resolution_from_json(text);  // checks the JSON itself
+    try {
+        cv::FileStorage file(text, cv::FileStorage::READ | cv::FileStorage::MEMORY |
+                                       cv::FileStorage::FORMAT_JSON);
+        const cv::FileNode device = file["device"];
+        if (!device.empty()) {
+            settings.device = device.isString() ? static_cast<std::string>(device) : "";
+            if (settings.device != "cpu" && settings.device != "gpu") {
+                throw std::runtime_error("\"device\" must be \"cpu\" or \"gpu\"");
+            }
+        }
+    } catch (const cv::Exception& e) {
+        throw std::runtime_error(std::string("not valid JSON: ") + e.what());
+    }
+    return settings;
+}

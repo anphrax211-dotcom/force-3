@@ -17,6 +17,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
@@ -211,6 +212,27 @@ void test_stretch() {
     CHECK(contains(error_of("{ \"screen\": [1920, 1080], \"scaling\": \"fit\" }"),
                    "\"scaling\""));
     CHECK(error_of("not json") != "no error");
+
+    // force-app.json as a whole: the resolution and, once chosen, the device.
+    const std::string chosen = to_json(AppSettings{wide, "gpu"});
+    CHECK(contains(chosen, ", \"device\": \"gpu\" }"));
+    const AppSettings read = settings_from_json(chosen);
+    CHECK(read.resolution == wide && read.device == "gpu");
+    CHECK(to_json(AppSettings{native, ""}) == to_json(native));
+    CHECK(settings_from_json(to_json(native)).device.empty());
+    CHECK(settings_from_json(to_json(AppSettings{bars, "cpu"})).device == "cpu");
+    const auto settings_error = [](const std::string& text) {
+        try {
+            settings_from_json(text);
+        } catch (const std::runtime_error& e) {
+            return std::string(e.what());
+        }
+        return std::string("no error");
+    };
+    CHECK(contains(settings_error("{ \"screen\": [1920, 1080], \"device\": \"dml\" }"),
+                   "\"device\""));
+    CHECK(contains(settings_error("{ \"screen\": [1920, 1080], \"device\": 1 }"), "\"device\""));
+    CHECK(contains(settings_error("{ \"device\": \"gpu\" }"), "\"screen\""));
 }
 
 void test_capture_status() {
@@ -507,6 +529,129 @@ void write_file(const std::filesystem::path& path, const std::string& text) {
     std::ofstream(path, std::ios::binary) << text;
 }
 
+// Where models run: force-2's "dml" device, and DetectionSession::set_device()
+// rebuilding the running model on another device.
+void test_device(const std::filesystem::path& data, LogBuffer& log) {
+    std::printf("device\n");
+    CHECK(OnnxDetector::device_available("cpu"));
+    CHECK(!OnnxDetector::device_available("gpu"));
+    CHECK(!OnnxDetector::device_available(""));
+    const bool dml = OnnxDetector::device_available("dml");
+    std::printf("  this ONNX Runtime build %s DirectML\n", dml ? "has" : "does not have");
+
+    // "dml" runs on DirectML where the build has it and a GPU starts; anywhere
+    // else on the CPU, with a warning that says why.
+    {
+        OnnxDetector detector((data / "model_a.onnx").string(), 0.25f, 0.45f, 640, "dml");
+        const std::string provider = detector.provider();
+        std::printf("  \"dml\" ran on %s\n", provider.c_str());
+        CHECK(provider == "CPUExecutionProvider" ||
+              (dml && provider == "DmlExecutionProvider"));
+        if (!dml) {
+            CHECK(logged(log, "device \"dml\" requested, but this ONNX Runtime build has no "
+                              "DmlExecutionProvider; using the CPU"));
+        } else if (provider == "CPUExecutionProvider") {
+            CHECK(logged(log, "could not use DmlExecutionProvider ("));
+        }
+        CHECK(detector.infer(test_frame()).size() == 3);
+    }
+    bool threw = false;
+    try {
+        OnnxDetector detector((data / "model_a.onnx").string(), 0.25f, 0.45f, 640, "gpu");
+    } catch (const std::invalid_argument& e) {
+        threw = contains(e.what(), "\"cuda\", \"dml\" or \"cpu\"");
+    }
+    CHECK(threw);
+
+    // models.json takes "dml" too.
+    const std::filesystem::path registry =
+        std::filesystem::temp_directory_path() / "force-app-test-models.json";
+    {
+        std::ofstream out(registry);
+        out << "{ \"models\": [ { \"id\": \"m\", \"path\": \""
+            << std::filesystem::absolute(data / "model_a.onnx").generic_string()
+            << "\", \"device\": \"dml\" } ] }\n";
+    }
+    const std::vector<ModelEntry> dml_models = load_models(registry.string());
+    CHECK(dml_models.size() == 1 && dml_models[0].device == "dml");
+    std::filesystem::remove(registry);
+
+    const std::vector<ModelEntry> models = load_models((data / "models.json").string());
+    const std::vector<Preset> presets =
+        load_presets((data / "presets.json").string(), models);
+    DetectionSession session(models, presets);
+    CHECK(!session.device());
+    // Nothing running: nothing to build.
+    session.set_device(std::string("cpu"));
+    CHECK(session.device() && *session.device() == "cpu" && !session.pending());
+
+    session.select_preset("a-squares");
+    CHECK(pump(session) == Outcome::Swapped);
+    CHECK(session.active()->entry.device == "cpu");
+    session.tuning().conf = 0.33f;  // an edit after the preset
+    const std::vector<int> classes = session.classes().ids();
+    const std::uint64_t generation = session.model_generation();
+
+    // The same device again: nothing to build.
+    session.set_device(std::string("cpu"));
+    CHECK(!session.pending());
+
+    // Another device: the running model is built again on it, and keeps
+    // running meanwhile; its preset, classes and tuning stay.
+    session.set_device(std::string("dml"));
+    CHECK(session.pending() && session.pending()->device_rebuild);
+    CHECK(session.pending() && session.pending()->what == "model 'game_a' on DirectML");
+    CHECK(logged(log, "building model 'game_a' on DirectML on the worker thread (dml)"));
+    CHECK(session.active()->entry.device == "cpu");
+    CHECK(session.process(test_frame(), {320, 240}).ran);
+    CHECK(pump(session) == Outcome::Swapped);
+    CHECK(session.active()->entry.device == "dml");
+    CHECK(session.model_generation() == generation + 1);
+    CHECK(session.preset() && session.preset()->name == "a-squares");
+    CHECK(approx(session.tuning().conf, 0.33f));
+    CHECK(session.classes().ids() == classes);
+    CHECK(session.preset_modified());
+    std::optional<ActiveFields> fields = session.active_fields();
+    CHECK(fields && contains(fields->provider, "(requested dml)"));
+    CHECK(session.process(test_frame(), {320, 240}).ran);
+
+    // A selection for the running model during the rebuild applies at once,
+    // and the rebuild stays: what was applied carries over.
+    session.set_device(std::string("cpu"));
+    CHECK(session.pending() && session.pending()->device_rebuild);
+    session.select_model("game_a");  // drops the preset now
+    CHECK(!session.preset() && session.classes().all());
+    CHECK(session.pending() && session.pending()->device_rebuild);
+    CHECK(pump(session) == Outcome::Swapped);
+    CHECK(session.active()->entry.device == "cpu");
+    CHECK(!session.preset() && session.classes().all());
+
+    // Back to the running model's device before the rebuild lands: cancelled.
+    session.set_device(std::string("dml"));
+    CHECK(session.pending());
+    session.set_device(std::string("cpu"));
+    CHECK(!session.pending());
+    CHECK(logged(log, "device the CPU cancels the pending model 'game_a' on DirectML"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(!session.poll());
+    CHECK(session.active()->entry.device == "cpu");
+
+    // A switch pending to another model is built again on the new device.
+    session.select_model("game_b");
+    CHECK(session.pending() && !session.pending()->device_rebuild);
+    session.set_device(std::string("dml"));
+    CHECK(session.pending() && session.pending()->what == "model 'game_b'");
+    CHECK(pump(session) == Outcome::Swapped);
+    CHECK(session.active()->entry.id == "game_b" && session.active()->entry.device == "dml");
+
+    // nullopt: models.json's device again.
+    session.set_device(std::nullopt);
+    CHECK(session.pending() &&
+          session.pending()->what == "model 'game_b' on models.json's device");
+    CHECK(pump(session) == Outcome::Swapped);
+    CHECK(session.active()->entry.id == "game_b" && session.active()->entry.device == "cpu");
+}
+
 void test_json_export(const std::filesystem::path& data, LogBuffer& log) {
     std::printf("json export\n");
     (void)log;
@@ -644,6 +789,7 @@ int main(int argc, char** argv) {
         test_log_buffer();
         test_capture_status();
         test_session(argv[1], *log);
+        test_device(argv[1], *log);
         test_json_export(argv[1], *log);
     } catch (const std::exception& e) {
         std::printf("FAIL: exception: %s\n", e.what());

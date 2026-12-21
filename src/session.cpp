@@ -16,6 +16,23 @@ bool same_model(const ModelEntry& lhs, const ModelEntry& rhs) {
 
 std::string quoted(const std::string& text) { return "'" + text + "'"; }
 
+// A device for the log and the pending line.
+std::string device_text(const std::optional<std::string>& device) {
+    if (!device) {
+        return "models.json's device";
+    }
+    if (*device == "cpu") {
+        return "the CPU";
+    }
+    if (*device == "dml") {
+        return "DirectML";
+    }
+    if (*device == "cuda") {
+        return "CUDA";
+    }
+    return *device;
+}
+
 }  // namespace
 
 bool operator==(const Tuning& lhs, const Tuning& rhs) {
@@ -106,12 +123,48 @@ void DetectionSession::select_preset(const std::string& name) {
             "preset " + quoted(name) + " (model " + quoted(preset->model_id) + ")");
 }
 
+void DetectionSession::set_device(std::optional<std::string> device) {
+    if (device == device_) {
+        return;
+    }
+    device_ = std::move(device);
+    const std::string on = device_text(device_);
+    spdlog::info("device: {}", on);
+    if (pending_ && pending_->device_rebuild && active_ &&
+        with_device(pending_->entry).device == active_->entry.device) {
+        // Back to the device the running model is on: no rebuild needed.
+        spdlog::info("device {} cancels the pending {}", on, pending_->what);
+        switcher_.cancel();
+        pending_.reset();
+        return;
+    }
+    if (pending_) {
+        // Requested for the old device: build it again on the new one.
+        Pending pending = *pending_;
+        request(pending.entry, pending.preset, pending.what, pending.device_rebuild);
+        return;
+    }
+    if (!active_) {
+        return;
+    }
+    // models.json's entry, for going back to its device; the running copy if
+    // a reload has dropped it.
+    const ModelEntry* listed = find_model(models_, active_->entry.id);
+    const ModelEntry base =
+        listed && same_model(*listed, active_->entry) ? *listed : active_->entry;
+    if (with_device(base).device == active_->entry.device) {
+        return;
+    }
+    request(base, std::nullopt, "model " + quoted(base.id) + " on " + on, true);
+}
+
 bool DetectionSession::poll() {
     std::optional<SwitchResult> result = switcher_.take_result();
     if (!result) {
         return false;
     }
     const std::string what = pending_ ? pending_->what : "model " + quoted(result->model_id);
+    const bool keep_settings = pending_ && pending_->device_rebuild;
     pending_.reset();
 
     if (!result->model) {
@@ -124,7 +177,9 @@ bool DetectionSession::poll() {
     // Nothing else holds the current model: this thread is between frames.
     switcher_.retire(std::exchange(active_, std::move(result->model)));
     ++generation_;
-    if (result->preset) {
+    if (keep_settings) {
+        // The same model on another device: its class ids still hold.
+    } else if (result->preset) {
         apply_preset(*result->preset, std::move(result->classes));
     } else {
         clear_preset();
@@ -244,17 +299,25 @@ std::string DetectionSession::describe() const {
 }
 
 void DetectionSession::request(const ModelEntry& entry, std::optional<Preset> preset,
-                               std::string what) {
+                               std::string what, bool device_rebuild) {
     if (pending_) {
         spdlog::info("{} replaces the pending {}", what, pending_->what);
     }
-    spdlog::info("building {} on the worker thread", what);
-    switcher_.request({entry, std::move(preset)});
-    pending_ = Pending{std::move(what), Clock::now()};
+    const ModelEntry built = with_device(entry);
+    spdlog::info("building {} on the worker thread ({})", what, built.device);
+    switcher_.request({built, preset});
+    pending_ = Pending{std::move(what), Clock::now(), entry, std::move(preset), device_rebuild};
+}
+
+ModelEntry DetectionSession::with_device(ModelEntry entry) const {
+    if (device_) {
+        entry.device = *device_;
+    }
+    return entry;
 }
 
 void DetectionSession::drop_pending(const std::string& replaced_by) {
-    if (!pending_) {
+    if (!pending_ || pending_->device_rebuild) {
         return;
     }
     spdlog::info("{} replaces the pending {}", replaced_by, pending_->what);

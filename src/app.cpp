@@ -128,11 +128,28 @@ void size_row(const char* label, const char* id, int* edit, cv::Size& target) {
 }
 
 // A faint, small, wrapped line in the value column, under a property row.
-void row_note(const std::string& text) {
+void row_note(const std::string& text, const ImVec4& color) {
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ui::field_label_width());
     ImGui::PushFont(nullptr, font_size::caption);
-    colored_text(palette().faint, text);
+    colored_text(color, text);
     ImGui::PopFont();
+}
+
+void row_note(const std::string& text) { row_note(text, palette().faint); }
+
+// An execution provider as the window names it: CPU, DirectML or CUDA.
+std::string provider_label(const std::string& provider) {
+    if (provider == "CPUExecutionProvider") {
+        return "CPU";
+    }
+    if (provider == "DmlExecutionProvider") {
+        return "DirectML";
+    }
+    if (provider == "CUDAExecutionProvider") {
+        return "CUDA";
+    }
+    const std::size_t suffix = provider.find("ExecutionProvider");
+    return suffix == std::string::npos ? provider : provider.substr(0, suffix);
 }
 
 std::tm local_time(std::time_t time) {
@@ -168,6 +185,26 @@ App::App(DetectionSession& session, LogBuffer& log, Platform& platform, float ui
     reference_xy_[0] = desktop.width / 2;
     reference_xy_[1] = desktop.height / 2;
     region_edit_ = fov_capture_region();
+
+    // DirectML first: it runs on any DirectX 12 GPU, NVIDIA's included.
+    gpu_device_ = OnnxDetector::device_available("dml")    ? "dml"
+                  : OnnxDetector::device_available("cuda") ? "cuda"
+                                                           : "";
+    spdlog::info("GPU in this ONNX Runtime build: {}",
+                 gpu_device_ == "dml"    ? "DirectML"
+                 : gpu_device_ == "cuda" ? "CUDA"
+                                         : "none");
+    set_device_choice(gpu_device_.empty() ? "cpu" : "gpu", false);
+}
+
+void App::set_device_choice(const std::string& choice, bool save) {
+    device_choice_ = choice == "gpu" ? "gpu" : "cpu";
+    session_.set_device(device_choice_ == "gpu" && !gpu_device_.empty() ? gpu_device_
+                                                                        : std::string("cpu"));
+    if (save) {
+        device_setting_ = device_choice_;
+        save_settings();
+    }
 }
 
 void App::set_resolution(const Resolution& resolution) {
@@ -179,14 +216,18 @@ void App::set_resolution(const Resolution& resolution) {
         game_edit_[1] = resolution_.game.height;
         custom_game_ = custom_game_ || listed_game_size(resolution_.game) < 0;
     }
+    save_settings();
+}
+
+void App::save_settings() {
     if (settings_path_.empty()) {
         return;
     }
     std::ofstream out(settings_path_, std::ios::binary | std::ios::trunc);
-    out << to_json(resolution_);
+    out << to_json(AppSettings{resolution_, device_setting_});
     out.close();
     if (!out) {
-        app_error_ = "could not save the display settings to " + settings_path_;
+        app_error_ = "could not save the settings to " + settings_path_;
         spdlog::error("{}", app_error_);
     }
 }
@@ -201,18 +242,23 @@ void App::use_settings_file(std::string path) {
         std::ifstream in(settings_path_, std::ios::binary);
         const std::string text((std::istreambuf_iterator<char>(in)),
                                std::istreambuf_iterator<char>());
-        const Resolution loaded = resolution_from_json(text);
+        const AppSettings loaded = settings_from_json(text);
         const std::string path_in_use = std::move(settings_path_);
         settings_path_.clear();  // loading is no reason to write the file
-        set_resolution(loaded);
+        set_resolution(loaded.resolution);
+        if (!loaded.device.empty()) {
+            device_setting_ = loaded.device;
+            set_device_choice(loaded.device, false);
+        }
         settings_path_ = path_in_use;
-        spdlog::info("display settings from {}: screen {}, game {}", settings_path_,
+        spdlog::info("settings from {}: screen {}, game {}, device {}", settings_path_,
                      size_text(resolution_.screen),
                      is_scaled(resolution_)
                          ? size_text(resolution_.game) +
                                (resolution_.scaling == Scaling::black_bars ? ", black bars"
                                                                         : ", stretched")
-                         : std::string("as the screen"));
+                         : std::string("as the screen"),
+                     loaded.device.empty() ? std::string("not chosen") : loaded.device);
     } catch (const std::exception& e) {
         app_error_ = settings_path_ + " did not load, the defaults stay: " + e.what();
         spdlog::error("{}", app_error_);
@@ -558,12 +604,7 @@ void App::draw_header() {
 
     std::string model;
     if (const ActiveModel* active = session_.active()) {
-        std::string provider = active->detector->provider();
-        const std::size_t suffix = provider.find("ExecutionProvider");
-        if (suffix != std::string::npos) {
-            provider.erase(suffix);
-        }
-        model = active->entry.id + " \xC2\xB7 " + provider;
+        model = active->entry.id + " \xC2\xB7 " + provider_label(active->detector->provider());
     }
 
     const CaptureStatus state = status();
@@ -723,14 +764,40 @@ void App::draw_model_controls() {
     }
     draw_copy_popup();
 
+    // Where models run. Without a GPU provider in this ONNX Runtime build
+    // there is nothing to choose.
+    ui::field("Device");
+    const char* labels[] = {"CPU", gpu_device_ == "cuda"  ? "GPU (CUDA)"
+                                   : gpu_device_ == "dml" ? "GPU (DirectML)"
+                                                          : "GPU"};
+    int device = device_choice_ == "gpu" && !gpu_device_.empty() ? 1 : 0;
+    ImGui::BeginDisabled(gpu_device_.empty());
+    if (ui::segmented("##device", labels, 2, &device)) {
+        set_device_choice(device == 1 ? "gpu" : "cpu");
+    }
+    ImGui::EndDisabled();
+
     // What the Active model panel used to list, down to the times.
     if (const std::optional<ActiveFields> fields = session_.active_fields()) {
-        char text[128];
-        std::snprintf(text, sizeof(text), "Built in %.0f ms \xC2\xB7 inference %.1f ms on average",
-                      fields->build_ms, active->detector->get_avg_inference_ms());
+        const std::string provider = active->detector->provider();
+        char text[160];
+        std::snprintf(text, sizeof(text),
+                      "%s \xC2\xB7 built in %.0f ms \xC2\xB7 inference %.1f ms on average",
+                      provider_label(provider).c_str(), fields->build_ms,
+                      active->detector->get_avg_inference_ms());
         row_note(text);
+        if (gpu_device_.empty()) {
+            row_note("This ONNX Runtime build has no GPU support.");
+        }
+        const bool rebuilding = session_.pending() && session_.pending()->device_rebuild;
+        if (device == 1 && provider == "CPUExecutionProvider" && !rebuilding) {
+            row_note("The GPU did not start, so the model runs on the CPU. The log says why.",
+                     palette().warning);
+        }
     } else {
-        row_note("No model loaded: pick a model or a preset.");
+        row_note(gpu_device_.empty() ? "No model loaded: pick a model or a preset. This build "
+                                       "has no GPU support: models run on the CPU."
+                                     : "No model loaded: pick a model or a preset.");
     }
 
     if (const std::optional<DetectionSession::Pending>& pending = session_.pending()) {

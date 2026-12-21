@@ -61,6 +61,7 @@ struct Options {
     cv::Size game;         // a stretched game's resolution; empty: none
     bool bars = false;     // black bars rather than stretched
     int fov = -2;          // FOV radius; -2: the app's default
+    std::string device;    // "cpu" or "gpu"; empty: the app's default
     // A mouse drag once the model is loaded: press at (x, y), move dy, release.
     std::optional<cv::Point3i> drag;
 };
@@ -80,6 +81,7 @@ void usage() {
         "                      stand-in screen is scaled to it, as the desktop is in game\n"
         "  --bars              with --game: black bars rather than stretched\n"
         "  --fov <px>          FOV radius in screen pixels (-1: the largest)\n"
+        "  --device <name>     cpu or gpu (default: gpu if the ONNX Runtime build has one)\n"
         "  --drag <x>,<y>,<dy> once loaded, press the mouse at window point (x, y) (scale\n"
         "                      1), move it dy down (negative: up) over 10 frames, release\n"
         "  --fonts <dir>       Inter and Anton (default: the source tree's assets/fonts)\n"
@@ -148,6 +150,11 @@ bool parse(int argc, char** argv, Options& options) {
             if (options.fov < -1) {
                 return false;
             }
+        } else if (arg == "--device") {
+            if (value != "cpu" && value != "gpu") {
+                return false;
+            }
+            options.device = value;
         } else {
             return false;
         }
@@ -372,13 +379,17 @@ int main(int argc, char** argv) {
     {
         ShotPlatform platform(std::move(screen));
         DetectionSession session(std::move(models), std::move(presets));
+        App app(session, *log, platform, options.scale,
+                RegistryFiles{options.models, options.presets, true}, registry_error);
+        // As force_app does: the device first, so the first build uses it.
+        if (!options.device.empty()) {
+            app.set_device_choice(options.device, false);
+        }
         if (!options.preset.empty()) {
             session.select_preset(options.preset);
         } else if (!options.model.empty()) {
             session.select_model(options.model);
         }
-        App app(session, *log, platform, options.scale,
-                RegistryFiles{options.models, options.presets, true}, registry_error);
         if (options.game.width > 0) {
             app.set_resolution(resolution);
         }

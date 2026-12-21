@@ -57,25 +57,41 @@ Once those branches merge, point the submodules at the merged commits
   for all three projects: `opencv4`, `spdlog`, and
   `imgui[win32-binding,dx11-binding]`. In manifest mode vcpkg reads only the
   top-level manifest, not the submodules' own `vcpkg.json` files.
-- ONNX Runtime: extract a release from
-  [its releases page](https://github.com/microsoft/onnxruntime/releases) and pass
-  its folder as `ONNXRUNTIME_ROOT`. For 1.32.0 the Windows packages are:
-  - `onnxruntime-win-x64-1.32.0.zip`: CPU only.
-  - `onnxruntime-win-x64-gpu_cuda12-1.32.0.zip`: CUDA 12. Use this one for a
-    GTX 10xx (Pascal) or older GPU: CUDA 13 no longer supports them.
-  - `onnxruntime-win-x64-gpu_cuda13-1.32.0.zip`: CUDA 13, for newer GPUs.
+- ONNX Runtime, as a folder with `include/` and `lib/`, passed as
+  `ONNXRUNTIME_ROOT`. The build you pick decides what the
+  [Device](#device) switch offers:
+  - **DirectML** (the one the Windows CI uses): the CPU and any DirectX 12 GPU,
+    AMD, Intel or NVIDIA. Microsoft publishes it only as NuGet packages, and
+    **1.24.4 is the last version**: newer ONNX Runtime releases have no
+    DirectML build. A `.nupkg` is a zip. From
+    [`Microsoft.ML.OnnxRuntime.DirectML` 1.24.4](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime.DirectML/1.24.4),
+    copy `build/native/include/*` to `include/` and `runtimes/win-x64/native/*`
+    to `lib/`. From
+    [`Microsoft.AI.DirectML` 1.15.4](https://www.nuget.org/packages/Microsoft.AI.DirectML/1.15.4),
+    copy `bin/x64-win/DirectML.dll` to `lib/` too, so the build ships it next
+    to the app. The CI's *Download ONNX Runtime (DirectML)* step does exactly
+    this.
+  - CPU only, or CUDA (NVIDIA only): a release zip from
+    [the releases page](https://github.com/microsoft/onnxruntime/releases),
+    extracted as is. For 1.32.0:
+    - `onnxruntime-win-x64-1.32.0.zip`: CPU only.
+    - `onnxruntime-win-x64-gpu_cuda12-1.32.0.zip`: CUDA 12. Use this one for a
+      GTX 10xx (Pascal) or older GPU: CUDA 13 no longer supports them.
+    - `onnxruntime-win-x64-gpu_cuda13-1.32.0.zip`: CUDA 13, for newer GPUs.
 
-  force-2's README names the GPU package `onnxruntime-win-x64-gpu-<version>.zip`;
-  1.32.0 has no package by that name. For `"device": "cuda"` models, install the
-  CUDA and cuDNN versions that ONNX Runtime's CUDA execution provider page lists
-  for that release, with their DLLs on `PATH`.
+    force-2's README names the GPU package `onnxruntime-win-x64-gpu-<version>.zip`;
+    1.32.0 has no package by that name. For CUDA, install the CUDA and cuDNN
+    versions that ONNX Runtime's CUDA execution provider page lists for that
+    release, with their DLLs on `PATH`.
+
+  One ONNX Runtime build has DirectML or CUDA, not both.
 
 ## Build
 
 ```powershell
 cmake -B build -S . `
   -DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake `
-  -DONNXRUNTIME_ROOT=C:/libs/onnxruntime-win-x64-gpu_cuda12-1.32.0
+  -DONNXRUNTIME_ROOT=C:/libs/onnxruntime-dml-1.24.4
 cmake --build build --config Release
 ctest --test-dir build -C Release        # app_core_test
 ```
@@ -83,7 +99,8 @@ ctest --test-dir build -C Release        # app_core_test
 - force and force-2 are built with `add_subdirectory` from their own
   CMakeLists files, unchanged. Only their libraries (`screen_capture`,
   `detector`) are built; their test harnesses stay out of the default build.
-- The build copies the ONNX Runtime DLLs (the CUDA provider's included) next to
+- The build copies every DLL in the ONNX Runtime folder's `lib/`
+  (`DirectML.dll`, or the CUDA provider's, included) next to
   `force_app.exe` and `app_core_test.exe`, and `assets/fonts` to `fonts\`
   next to `force_app.exe`.
 - Without vcpkg's imgui, CMake fetches Dear ImGui v1.93.1 and builds its Win32
@@ -114,8 +131,10 @@ xvfb-run -s "-screen 0 2560x1600x24" build/ui_shot --models tests/data/models.js
 the size; `--fonts <dir>` picks the fonts (default `assets/fonts`). `--game
 1440x1080` (with `--bars` for black bars) renders a stretched game: the
 stand-in screen is scaled to that size, as the desktop is while such a game
-runs. `--fov <px>` sets the FOV, and `--drag <x>,<y>,<dy>` sends a mouse press,
-move and release through ImGui, for checking the FOV map's drag. `--help`
+runs. `--fov <px>` sets the FOV, `--device cpu|gpu` the device as the app's option
+does, and `--drag <x>,<y>,<dy>` sends a mouse press,
+move and release through ImGui, for checking the FOV map's drag or clicking a
+control. `--help`
 lists the rest. CMake fetches Dear ImGui v1.93.1 for it;
 the Windows build uses vcpkg's imgui, so the two can differ slightly.
 
@@ -133,6 +152,7 @@ the Windows build uses vcpkg's imgui, so the two can differ slightly.
 | `--model <id>` | Start building this model at startup. |
 | `--preset <name>` | Apply this preset at startup (building its model). Not with `--model`. |
 | `--capture` | Start capturing at startup. |
+| `--device <cpu\|gpu>` | Run models on the CPU or the GPU for this run, without saving the choice. Default: the choice saved in `force-app.json`, else the GPU when the ONNX Runtime build has one. See [Device](#device). |
 | `--exit-after <s>` | Exit after `s` seconds, logging one summary line: loop iterations, frames captured and processed, model, preset, FOV radius, capture state, last result, errors. For smoke tests. |
 
 - With neither option, no model is loaded. Capture and preview work; nothing is
@@ -141,8 +161,8 @@ the Windows build uses vcpkg's imgui, so the two can differ slightly.
   the loader's message (file, entry and field). The app still starts.
 - The app is a console program: the console shows the same log as the
   window's Log panel.
-- The *Resolution* settings are kept in `force-app.json` in the current
-  folder, written when they change. A file that does not load is reported in
+- The *Resolution* settings and the *Device* choice are kept in
+  `force-app.json` in the current folder, written when they change. A file that does not load is reported in
   the window, and the defaults are used.
 - **Keep the app window outside the capture region.** Inside it, the preview
   captures itself: every frame differs, so `grab()` never reports a static
@@ -240,8 +260,35 @@ Two icon buttons follow the Preset dropdown:
   lists in use stay. The running model and preset are not touched: to rebuild
   a model whose entry changed, choose it again.
 
-Under the row, one line gives the running model's build time and average
-inference time. The rest of its details are under [Advanced](#advanced).
+### Device
+
+The row under the preset: **CPU** or **GPU**. The GPU button names what the
+ONNX Runtime build has: **GPU (DirectML)** for the DirectML build (any
+DirectX 12 GPU: AMD, Intel or NVIDIA; the build the Windows CI makes), **GPU
+(CUDA)** for a CUDA build (NVIDIA only). With a CPU-only ONNX Runtime the row
+is greyed out on CPU, and a line under it says the build has no GPU support.
+
+- Clicking the other side rebuilds the running model on that device, on the
+  worker thread like a model change: the current model keeps detecting
+  meanwhile, and the preset, the target classes and conf, iou and max distance
+  carry over. Clicking back before the build finishes cancels it. A model or
+  preset chosen meanwhile is built on the new device.
+- The choice applies to every model. The app ignores `"device"` in
+  `models.json`.
+- The GPU can fail to start: no DirectX 12 GPU, a driver problem, or for
+  CUDA, missing CUDA or cuDNN DLLs. The model then runs on the CPU, the line
+  under the row starts with *CPU* instead of *DirectML* or *CUDA*, a yellow
+  line says the GPU did not start, and the log gives ONNX Runtime's reason.
+- DirectML uses the high-performance GPU when there are several (a laptop's
+  discrete GPU over its integrated one). It does not use software adapters,
+  so a machine with no GPU, such as the CI runner, falls back to the CPU.
+- The choice is saved in `force-app.json` (`"device": "gpu"` or `"cpu"`).
+  With no saved choice, the app starts on the GPU when the build has one.
+  `--device` overrides it for one run without saving.
+
+Under the row, one line gives what the running model runs on (CPU, DirectML
+or CUDA), its build time and its average inference time. The rest of its
+details are under [Advanced](#advanced).
 
 ### Detection
 
@@ -421,16 +468,21 @@ only for a result made by the model currently active.
 `.github/workflows/windows.yml` runs on every push (except README-only changes)
 and on demand, on a GitHub-hosted `windows-latest` runner:
 
-1. Builds everything with MSVC and vcpkg, against ONNX Runtime 1.32.0 (CPU).
+1. Builds everything with MSVC and vcpkg, against the DirectML build of ONNX
+   Runtime 1.24.4 with `DirectML.dll` 1.15.4, both from nuget.org.
 2. Runs `app_core_test`.
 3. Smoke run: `force_app.exe --preset a-squares --capture --exit-after 8` with
-   the test models. That opens the window, creates the Direct3D 11 device
-   (runners have no GPU, so it renders in software), runs a model build on the
-   worker thread and the capture → detect → draw loop, and exits. If Desktop
-   Duplication does not work on the runner's display, the summary line says so
-   and the step still passes; a crash or a hang fails it.
+   the test models, twice: `--device gpu` and `--device cpu`. That opens the
+   window, creates the Direct3D 11 device (runners have no GPU, so it renders
+   in software), runs a model build on the worker thread and the capture →
+   detect → draw loop, and exits. If Desktop Duplication does not work on the
+   runner's display, the summary line says so and the step still passes; a
+   crash or a hang fails it. A *device* annotation for each run gives the
+   build's GPU, the provider the model loaded with and, when the GPU did not
+   start, ONNX Runtime's reason. The runner has no GPU, so the GPU run is
+   expected to fall back to the CPU.
 4. Uploads `force-app-windows-x64` (kept 7 days): `force_app.exe`, the DLLs it
-   needs, its `fonts` folder, and the test models.
+   needs (`DirectML.dll` included), its `fonts` folder, and the test models.
 
 Each step's result also appears as an annotation on the commit's check, and a
 failure adds the failing lines.
@@ -458,19 +510,21 @@ To use the uploaded build on a Windows machine:
   checks the plumbing. The test models ignore the pixels and always report the
   same boxes.
 - For a real model, write a `models.json` for it (format in force-2's README).
-- For CUDA, the build is linked against the CPU package, which has the same
-  API. Replacing `onnxruntime.dll` and `onnxruntime_providers_shared.dll` with
-  those from the `gpu_cuda12` (or `gpu_cuda13`) package, adding its
-  `onnxruntime_providers_cuda.dll`, installing CUDA and cuDNN and setting
-  `"device": "cuda"` should work; it has not been tried.
+- It is the DirectML build: on an AMD, Intel or NVIDIA GPU with a DirectX 12
+  driver, the Device row offers **GPU (DirectML)**, chosen by default. Nothing
+  else needs installing for it.
+- For CUDA instead, build against a CUDA package of ONNX Runtime (see
+  [Requirements](#requirements)); that has not been tried.
 
 ## What was checked, and what needs a Windows run
 
 Checked in a Linux environment (no Windows, no GPU, no display):
 
-- `app_core_test`: **268 checks pass**, built with `-Wall -Wextra -Wpedantic`
-  and no warnings, and again under ThreadSanitizer with no reports. It runs
-  force-2's real `OnnxDetector` and `ModelSwitcher` (ONNX Runtime, CPU) on
+- `app_core_test`: **321 checks pass**, built with `-Wall -Wextra -Wpedantic`
+  and no warnings, and again under ThreadSanitizer with no reports. They pass
+  against ONNX Runtime 1.32.0 (CPU), 1.24.4 (CPU), and 1.24.4's CUDA
+  libraries with no GPU (CUDA fails to load, and the CPU fallback is used).
+  It runs force-2's real `OnnxDetector` and `ModelSwitcher` on
   synthetic models:
   - model swaps, same-model and cross-model presets, failed builds (model and
     preset) that keep the current model, latest-wins and cancel, destroying the
@@ -483,8 +537,14 @@ Checked in a Linux environment (no Windows, no GPU, no display):
     applying; snapshot JSON parsed back with `cv::FileStorage`;
   - stretch factors (stretched and black bars), the FOV region and radius,
     the target chosen in screen pixels (where stretching changes which
-    detection is nearest), and `force-app.json` read back, with its errors.
-- Windows cross-compile (MinGW-w64, `-Wall -Wextra -Wpedantic`): CMake
+    detection is nearest), and `force-app.json` read back, with its errors;
+  - the device switch: the running model rebuilt on the other device with its
+    preset, classes and settings kept, the rebuild cancelled by switching
+    back, a pending model moved to the new device, `"dml"` accepted by
+    force-2's registry and detector (falling back to the CPU when the provider
+    is missing), and the device in `force-app.json`.
+- Windows cross-compile (MinGW-w64, `-Wall -Wextra -Wpedantic`; the device
+  switch's sources also against the DirectML package's 1.24.4 headers): CMake
   configures the full Windows build (force, force-2, ImGui fetched, the app)
   and every object compiles with no warnings: the app's sources, force's
   `capture.cpp`, force-2's sources, ImGui and its Win32/DX11 backends. The link
@@ -515,6 +575,12 @@ Checked in a Linux environment (no Windows, no GPU, no display):
   and reload icons), rendered the same way: folded, with Advanced opened, with
   the classes dropdown open and with the copy box open (each opened by a click
   through `ui_shot --drag x,y,0`), and with a stretched game.
+- The Device row, rendered the same way: a CPU-only build (greyed out on CPU,
+  with the no-GPU line), a CUDA build on a machine with no GPU (GPU chosen,
+  the fallback to the CPU and the yellow line), and a click on GPU from a CPU
+  start (`ui_shot --drag`), which rebuilt the model on the worker thread and
+  kept the preset. *GPU (DirectML)* itself cannot be rendered here: DirectML
+  runs only on Windows.
 
 The Actions run for `4f66523` (the black-and-silver look) failed to compile
 `main.cpp` because of that `small` macro. Its *Report failures* step also
@@ -545,7 +611,7 @@ condensed panel, and the fixes above):
   FOV, and the capture followed it. Nothing in this run says how the app
   looks or behaves with input.
 
-Not run anywhere yet; these need a Windows PC, ideally with an NVIDIA GPU:
+Not run anywhere yet; these need a Windows PC with a DirectX 12 GPU:
 
 - The UI as a person sees and uses it: layout, the controls, DPI scaling and
   moving between monitors, dragging the window.
@@ -557,8 +623,8 @@ Not run anywhere yet; these need a Windows PC, ideally with an NVIDIA GPU:
   real display (8 ms `grab()` wait + vsync).
 - Capture access loss and recovery (resolution change, UAC, full-screen apps)
   and how the status line shows it.
-- A real YOLO model, the CUDA execution provider, and build and inference
-  times on a GPU.
+- The model on a real GPU: DirectML (AMD, Intel or NVIDIA) or CUDA, the
+  Device switch while capturing, and build and inference times on a GPU.
 
 ## Notes
 

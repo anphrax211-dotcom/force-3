@@ -82,6 +82,12 @@ public:
     struct Pending {
         std::string what;  // e.g. "preset 'b-green' (model 'game_b')"
         Clock::time_point since;
+        // What was asked for, before device(): built again if it changes.
+        ModelEntry entry;
+        std::optional<Preset> preset;
+        // A rebuild of the running model on another device: the preset, the
+        // classes and the tuning stay as they are when it is swapped in.
+        bool device_rebuild = false;
     };
 
     DetectionSession(std::vector<ModelEntry> models, std::vector<Preset> presets);
@@ -106,6 +112,15 @@ public:
     // worker thread and the preset is applied together with it when poll()
     // swaps it in. A switch still pending is dropped either way.
     void select_preset(const std::string& name);
+
+    // Runs every model built from now on on `device` ("cpu", "cuda" or
+    // "dml", as OnnxDetector takes it) instead of its models.json device;
+    // nullopt goes back to models.json's. The model running is built again on
+    // the worker thread and swapped in by a later poll(), keeping its preset,
+    // classes and tuning; a switch still pending is built again on the new
+    // device instead. Nothing is built when the device stays the same.
+    void set_device(std::optional<std::string> device);
+    const std::optional<std::string>& device() const { return device_; }
 
     // The frame boundary. If a build has finished, swaps its model in and
     // applies its preset (or none), logging the active-model line, and
@@ -160,8 +175,14 @@ public:
     std::string describe() const;
 
 private:
-    void request(const ModelEntry& entry, std::optional<Preset> preset, std::string what);
+    void request(const ModelEntry& entry, std::optional<Preset> preset, std::string what,
+                 bool device_rebuild = false);
+    // For a selection that applies to the running model at once: drops a
+    // pending switch to another model. A rebuild of the running model on
+    // another device stays: what is applied now carries over to it.
     void drop_pending(const std::string& replaced_by);
+    // `entry` as it is built: with device() in place of its own device.
+    ModelEntry with_device(ModelEntry entry) const;
     void apply_preset(const Preset& preset, ClassFilter classes);
     void clear_preset();
     void log_active(const std::string& event, const std::string& previous) const;
@@ -181,6 +202,7 @@ private:
 
     std::optional<Pending> pending_;
     std::string last_error_;
+    std::optional<std::string> device_;
 
     // Last: destroyed first, so its worker is joined while active_ exists.
     ModelSwitcher switcher_;

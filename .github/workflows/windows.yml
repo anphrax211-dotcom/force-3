@@ -3,7 +3,8 @@
 #
 # GitHub-hosted runners have no GPU and no physical display, so this checks
 # the MSVC build, the link, the DLL deployment and the portable tests on
-# Windows; not CUDA, real capture or the UI.
+# Windows; not the GPU (DirectML falls back to the CPU there), real capture or
+# the UI.
 #
 # Results are also reported as annotations (notices, and errors with the
 # failing lines), readable on the commit's checks without opening the logs.
@@ -28,7 +29,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 180
     env:
-      ORT_VERSION: 1.32.0
+      # Microsoft's DirectML builds of ONNX Runtime stop at 1.24.4.
+      ORT_VERSION: 1.24.4
+      DIRECTML_VERSION: 1.15.4
     defaults:
       run:
         shell: bash
@@ -61,18 +64,33 @@ jobs:
           key: vcpkg-packages-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json') }}
           restore-keys: vcpkg-packages-
 
-      # The CPU package. The CUDA 12 package (onnxruntime-win-x64-gpu_cuda12-*)
-      # has the same API and the same onnxruntime.dll name; see the README.
-      - name: Download ONNX Runtime
+      # The DirectML build of ONNX Runtime: the CPU and any DirectX 12 GPU
+      # (AMD, Intel or NVIDIA). NuGet packages, laid out here as a release
+      # zip (include/ and lib/) with DirectML.dll from Microsoft.AI.DirectML
+      # in lib/, so the build copies it next to force_app.exe.
+      - name: Download ONNX Runtime (DirectML)
         run: |
           trap 'echo "::error title=$GITHUB_JOB step::$BASH_COMMAND exited with $?"' ERR
-          name="onnxruntime-win-x64-$ORT_VERSION"
-          curl -sSfL -o "$RUNNER_TEMP/$name.zip" \
-            "https://github.com/microsoft/onnxruntime/releases/download/v$ORT_VERSION/$name.zip"
-          7z x -y -o"$RUNNER_TEMP" "$RUNNER_TEMP/$name.zip" > /dev/null  # Git Bash has no unzip
-          root=$(cygpath -m "$RUNNER_TEMP/$name")
+          nuget=https://api.nuget.org/v3-flatcontainer
+          ort=microsoft.ml.onnxruntime.directml
+          dml=microsoft.ai.directml
+          curl -sSfL -o "$RUNNER_TEMP/ort.zip" "$nuget/$ort/$ORT_VERSION/$ort.$ORT_VERSION.nupkg"
+          curl -sSfL -o "$RUNNER_TEMP/dml.zip" "$nuget/$dml/$DIRECTML_VERSION/$dml.$DIRECTML_VERSION.nupkg"
+          # Git Bash has no unzip; 7z -r would also match other folders.
+          7z x -y -o"$RUNNER_TEMP/ort-pkg" "$RUNNER_TEMP/ort.zip" \
+            'build/native/include/*' 'runtimes/win-x64/native/*' > /dev/null
+          7z x -y -o"$RUNNER_TEMP/dml-pkg" "$RUNNER_TEMP/dml.zip" 'bin/x64-win/DirectML.dll' > /dev/null
+          root="$RUNNER_TEMP/onnxruntime-dml-$ORT_VERSION"
+          mkdir -p "$root/include" "$root/lib"
+          cp "$RUNNER_TEMP"/ort-pkg/build/native/include/* "$root/include/"
+          cp "$RUNNER_TEMP"/ort-pkg/runtimes/win-x64/native/* "$root/lib/"
+          cp "$RUNNER_TEMP/dml-pkg/bin/x64-win/DirectML.dll" "$root/lib/"
+          ls "$root/include" "$root/lib"
+          test -f "$root/include/onnxruntime_cxx_api.h"
           test -f "$root/lib/onnxruntime.lib"
-          echo "ONNXRUNTIME_ROOT=$root" >> "$GITHUB_ENV"
+          test -f "$root/lib/onnxruntime.dll"
+          test -f "$root/lib/DirectML.dll"
+          echo "ONNXRUNTIME_ROOT=$(cygpath -m "$root")" >> "$GITHUB_ENV"
 
       - name: Configure
         id: configure
@@ -119,16 +137,35 @@ jobs:
           # capture, runs the loop for a few seconds and exits. The runner's
           # display may not support Desktop Duplication: that is reported,
           # not failed. A crash or a hang fails the step.
+          #
+          # Twice: on the GPU (the default; the runner has none, so DirectML
+          # is expected to fall back to the CPU, which the notice shows) and
+          # on the CPU.
           cd build/Release
-          timeout 120 ./force_app.exe --models ../../tests/data/models.json \
-            --presets ../../tests/data/presets.json --preset a-squares \
-            --capture --exit-after 8 2>&1 | tee ../../smoke.log
-          status=${PIPESTATUS[0]}
-          summary=$(grep -E 'force-app ran' ../../smoke.log | tail -n 1)
-          echo "::notice title=smoke run::exit $status: ${summary:-no summary line}"
+          status=0
+          for device in gpu cpu; do
+            log=../../smoke-$device.log
+            # Both runs even if the first fails (the shell has -e).
+            set +e
+            timeout 120 ./force_app.exe --models ../../tests/data/models.json \
+              --presets ../../tests/data/presets.json --preset a-squares \
+              --device "$device" --capture --exit-after 8 2>&1 | tee "$log"
+            run=${PIPESTATUS[0]}
+            set -e
+            [ "$run" -eq 0 ] || status=$run
+            # "|| true": a line that is missing is reported, not failed.
+            summary=$(grep -E 'force-app ran' "$log" | tail -n 1 || true)
+            echo "::notice title=smoke run ($device)::exit $run: ${summary:-no summary line}"
+            # What the model ran on: the build's GPU, the provider it loaded
+            # with, and why the GPU did not start, if it did not.
+            gpu=$(grep -oE 'GPU in this ONNX Runtime build: .*' "$log" | tail -n 1 || true)
+            loaded=$(grep -oE 'OnnxDetector: loaded .*' "$log" | tail -n 1 || true)
+            fallback=$(grep -oE 'OnnxDetector: could not use .*' "$log" | tail -n 1 | cut -c1-600 || true)
+            echo "::notice title=device ($device)::${gpu:-no GPU line}; ${loaded:-no model loaded}${fallback:+; $fallback}"
+          done
           # Which fonts the window loaded: the bundled ones next to the exe,
           # Segoe UI, or ImGui's own.
-          fonts=$(grep -oE 'fonts: .*' ../../smoke.log | tail -n 1)
+          fonts=$(grep -oE 'fonts: .*' ../../smoke-gpu.log | tail -n 1 || true)
           echo "::notice title=fonts::${fonts:-no fonts line}"
           exit "$status"
 
@@ -142,7 +179,7 @@ jobs:
           set +o pipefail
           # Workflow commands need %, CR and LF escaped.
           escape() { sed -e 's/%/%25/g' -e 's/\r//g' | awk '{printf "%s%%0A", $0}'; }
-          for log in configure.log build.log test.log smoke.log; do
+          for log in configure.log build.log test.log smoke-gpu.log smoke-cpu.log; do
             [ -f "$log" ] || continue
             grep -E ': (fatal )?error |error MSB|CMake Error|failed|FAILED|Assertion' "$log" |
               sort -u | head -n 8 | while IFS= read -r line; do
